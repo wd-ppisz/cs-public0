@@ -278,8 +278,8 @@ def consume(store, row, config, catalog, ref, now):
 def run(config, now=None):
     """Bounded, journaled reader; this process has no capture or control access."""
     import fcntl
-    from egress_collector import (Store, deliver, digest, fingerprint, plain_file,
-                                 source_cursor, MAX_BYTES, MAX_ROWS)
+    from egress_collector import (Store, checkpoint, cursor_matches, deliver, digest,
+                                 source_backlog, source_stream, MAX_BYTES, MAX_ROWS)
     from egress_model import strict_json, MAX_RECORD
     expected = {'schema', 'sensor_id', 'owned_ipv4_networks', 'state_directory', 'eve_file',
         'metrics_file', 'details_file', 'updater_state_file', 'updater_module_file',
@@ -308,9 +308,13 @@ def run(config, now=None):
             started = time.monotonic()
             with store.db:
                 store.db.execute('DELETE FROM seen WHERE accepted<?', (now - 86400,))
-                with plain_file(config['eve_file']) as f:
-                    info = os.fstat(f.fileno());available = True
-                    cursor = source_cursor(store, f, info, config, now)
+                # Shared with the egress collector: drain the retained archive
+                # of a rotated EVE before following the new inode. The gap is
+                # still recorded once per rotation (continuity is not proven).
+                with source_stream(store, config, now) as source:
+                    f, info, cursor, live, archived = source
+                    available = True
+                    boundary = checkpoint(f, cursor.copy())
                     f.seek(cursor['offset']);consumed = 0
                     for _ in range(MAX_ROWS):
                         if consumed >= MAX_BYTES or time.monotonic() - started >= 3:
@@ -324,7 +328,13 @@ def run(config, now=None):
                             cursor['discarding'] = not raw.endswith(b'\n');store.count('dns:oversize')
                             store.put('last_invalid', now)
                         elif not raw.endswith(b'\n'):
-                            f.seek(offset);store.count('dns:partial');break
+                            store.count('dns:partial')
+                            if archived and f.tell() >= os.fstat(f.fileno()).st_size:
+                                # A closed archive cannot complete a torn line.
+                                store.put('last_invalid', now);store.gap('truncated', now)
+                            else:
+                                f.seek(offset)
+                            break
                         else:
                             ref = {'device': info.st_dev, 'inode': info.st_ino, 'offset': offset,
                                    'length': len(raw), 'record_sha256': digest(raw)}
@@ -340,9 +350,19 @@ def run(config, now=None):
                             finally:
                                 if store.db.in_transaction:store.db.execute('RELEASE dns_record')
                         cursor['offset'] = f.tell()
-                    cursor['offset'] = f.tell();cursor['fingerprint'] = fingerprint(f, cursor['offset'])
+                    cursor['offset'] = f.tell()
+                    after = os.fstat(f.fileno())
+                    if after.st_size < cursor['offset'] or not cursor_matches(f, after, boundary):
+                        # Roll back data and cursor together; the next run can
+                        # recover the previous boundary from the retained archive.
+                        raise ValueError('source generation changed during input batch')
+                    checkpoint(f, cursor)
+                    backlog = source_backlog(f, cursor, live, archived)
+                    if archived and cursor['offset'] >= after.st_size:
+                        # Archive drained: follow the generation that replaced it.
+                        cursor = cursor['next_cursor']
                     store.put('cursor', cursor)
-                    store.put('backlog_bytes', max(0, os.fstat(f.fileno()).st_size - cursor['offset']))
+                    store.put('backlog_bytes', backlog)
             deliver(store, config['details_file'], time.monotonic() + 1)
             success = True
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, OverflowError):
