@@ -23,6 +23,15 @@
   konfiguracja może nadal wymieniać `feodo`: updater akceptuje tę nazwę, nie
   pobiera źródła, nie publikuje jego metryk i usuwa jego stan. Zgodny następca
   v7 bez zmiany konfiguracji i bez przerwy w DROP.
+- Czytnik pasywnego DNS v3: przy rotacji `eve.json` najpierw dokańcza
+  zarchiwizowaną generację (`eve.json.1`), dopiero potem czyta nowy inode —
+  wspólny `source_stream` z kolektorem egress. Wcześniej rekordy dopisane do
+  starego pliku między ostatnim odczytem a rotacją ginęły. Licznik
+  `cs_public0_dns_collection_gaps_total{reason="inode_change"}` nadal rośnie
+  o jeden na rotację. Migracja z v2: `tools/dns_reader_upgrade.py` (bez restartu
+  producenta i bez utraty historii). Bundle v3 zawiera bieżący
+  `egress_collector.py`, więc limity cyklu czytnika DNS to 50000 rekordów
+  i 32 MiB (v2 miał 1000 i 2 MiB).
 
 ## 1.1.0 — 2026-11-11
 
