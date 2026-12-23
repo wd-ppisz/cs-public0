@@ -5,9 +5,12 @@ import json
 import os
 import re
 import struct
+import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'runtime'))
 import flow_probe as fp
@@ -156,6 +159,8 @@ class FailRatio(unittest.TestCase):
             vals = [0] * (len(fp.COUNTER_FIELDS) + len(fp.SVC_NAMES))
             vals[fp.COUNTER_FIELDS.index('syn_out')] = syn
             vals[fp.COUNTER_FIELDS.index('synack_in')] = ack
+            vals[fp.COUNTER_FIELDS.index('packets_out')] = 11 * syn
+            vals[fp.COUNTER_FIELDS.index('bytes_out')] = 1500 * syn
             return fp.COUNTERS.pack(*vals)
         items = [(struct.pack('<I', 7), raw(5, 4)), (struct.pack('<I', 8), raw(9, 0)),
                  (struct.pack('<I', 9), raw(1, 1))]
@@ -168,7 +173,7 @@ class FailRatio(unittest.TestCase):
             got = p.guest_counters()
         finally:
             fp.interfaces, fp.map_items, fp.map_delete = orig
-        self.assertEqual(got, {7: (self.VM, 5, 4, 0)})
+        self.assertEqual(got, {7: (self.VM, 5, 4, 0, 55, 7500)})
         self.assertEqual(deleted, [9])
         p.repaired = {7}                                  # egress on 7 re-attached this cycle
         fp.interfaces, fp.map_items, fp.map_delete = (lambda: {'vnet1': 7, 'vnet2': 8}),            (lambda fd, ks, vs: items), (lambda fd, key: None)
@@ -197,6 +202,316 @@ class FailRatio(unittest.TestCase):
         self.assertEqual(fp.DEFAULTS['thresholds']['D4_failed_conn_ratio'], 0.9)
         import flow_ship
         self.assertEqual(flow_ship.DETECTOR_SID['D4_failed_conn_ratio'], 100324)
+
+
+class OutVolume(unittest.TestCase):
+    VM, OTHER = 'vm-a', 'vm-b'
+    TH = {'D6_out_bps': 2_000_000_000, 'D6_out_pps': 100_000}
+
+    @staticmethod
+    def tap(vm, packets, nbytes):
+        return (vm, 0, 0, 0, packets, nbytes)
+
+    def test_flood_fires_on_bits_and_on_packets_normal_does_not(self):
+        w = fp.FailWindow()
+        w.update(0, {7: self.tap(self.VM, 0, 0), 8: self.tap(self.OTHER, 0, 0),
+                     9: self.tap('vm-c', 0, 0)})
+        # 60 s: vm-a 18 GB (2.4 Gbit/s), vm-b 7.2 M small packets (120k pps),
+        # vm-c 900 Mbit/s and 30k pps (below both thresholds).
+        w.update(25, {7: self.tap(self.VM, 1_000_000, 9_000_000_000),
+                      8: self.tap(self.OTHER, 3_600_000, 230_400_000),
+                      9: self.tap('vm-c', 900_000, 3_375_000_000)})
+        w.update(50, {7: self.tap(self.VM, 2_000_000, 18_000_000_000),
+                      8: self.tap(self.OTHER, 7_200_000, 460_800_000),
+                      9: self.tap('vm-c', 1_800_000, 6_750_000_000)})
+        ev = {e['vm_uuid']: e for e in w.evaluate(55, self.TH)}
+        self.assertEqual(set(ev), {self.VM, self.OTHER})
+        a, b = ev[self.VM], ev[self.OTHER]
+        self.assertEqual((a['detector'], a['measure'], a['threshold']), ('D6_out_volume', 'bps', 2_000_000_000))
+        self.assertAlmostEqual(a['value'], 2.4e9)
+        self.assertEqual((b['measure'], b['value'], b['out_pps']), ('pps', 120_000, 120_000))
+
+    def test_disabled_thresholds_and_gap_are_silent(self):
+        w = fp.FailWindow(max_gap=30)
+        w.update(0, {7: self.tap(self.VM, 0, 0)})
+        w.update(10, {7: self.tap(self.VM, 10_000_000, 20_000_000_000)})
+        self.assertEqual(w.evaluate(10, {}), [])          # host config without D6 keys
+        w.update(50, {7: self.tap(self.VM, 20_000_000, 40_000_000_000)})  # 40 s gap
+        self.assertEqual(w.evaluate(50, self.TH), [])     # not placed in time: dropped
+        self.assertNotIn(self.VM, w.rows)
+
+    def test_rate_uses_only_last_window(self):
+        w = fp.FailWindow(seconds=60, grace=5)
+        w.update(0, {7: self.tap(self.VM, 0, 0)})
+        w.update(1, {7: self.tap(self.VM, 0, 16_000_000_000)})   # 128 Gbit at second 1
+        self.assertEqual(len(w.evaluate(2, self.TH)), 1)
+        self.assertEqual(w.evaluate(61, self.TH), [])     # second 1 left the 60 s window
+
+    def test_long_sampling_interval_does_not_inflate_rate(self):
+        w = fp.FailWindow(max_gap=30)
+        for t in (0, 30, 60, 89):                        # steady 90k pps, uneven samples
+            w.update(t, {7: self.tap(self.VM, 90_000 * t, 0)})
+        self.assertEqual(w.evaluate(89, self.TH), [])
+        w.update(90, {7: self.tap(self.VM, 90_000 * 89 + 1_000_000, 0)})  # burst
+        self.assertEqual([e['measure'] for e in w.evaluate(90, self.TH)], ['pps'])
+
+    def test_steady_rate_just_over_threshold_counts_the_whole_window(self):
+        w = fp.FailWindow(max_gap=30)
+        for t in (0, 30, 60):
+            w.update(t, {7: self.tap(self.VM, 101_000 * t, 0)})
+        ev = w.evaluate(60, {'D6_out_pps': 100_000})
+        self.assertEqual(len(ev), 1)
+        self.assertAlmostEqual(ev[0]['value'], 101_000)
+        w.update(60.5, {7: self.tap(self.VM, 101_000 * 60.5, 0)})
+        self.assertAlmostEqual(w.evaluate(60.5, {'D6_out_pps': 100_000})[0]['value'], 101_000)
+
+    def test_d4_and_d6_together_and_defaults(self):
+        w = fp.FailWindow(grace=5)
+        w.update(0, {7: (self.VM, 0, 0, 0, 0, 0)})
+        w.update(1, {7: (self.VM, 400, 0, 0, 8_000_000, 512_000_000)})
+        got = sorted(e['detector'] for e in w.evaluate(7, fp.DEFAULTS['thresholds']))
+        self.assertEqual(got, ['D4_failed_conn_ratio', 'D6_out_volume'])
+        import flow_ship
+        self.assertEqual(flow_ship.DETECTOR_SID['D6_out_volume'], 100326)
+
+
+class Beaconing(unittest.TestCase):
+    VM = 'vm-a'
+    TH = {'D5_beacon_cv': 0.1, 'D5_min_conn': 12, 'D5_min_interval_s': 10, 'D5_max_interval_s': 600}
+
+    def feed(self, w, times, dst='203.0.113.7', port=443, vm=None):
+        for i, t in enumerate(times):
+            w.add(vm or self.VM, t, dst, port, 1000 + i)
+
+    def test_regular_connections_fire_once_per_day(self):
+        w = fp.BeaconWindow()
+        self.feed(w, [60.0 * i + (0.5 if i % 2 else 0) for i in range(15)])
+        ev = w.evaluate(900, self.TH)
+        self.assertEqual(len(ev), 1)
+        e = ev[0]
+        self.assertEqual((e['detector'], e['dst_ip'], e['dst_port'], e['connections']),
+                         ('D5_beaconing', '203.0.113.7', 443, 15))
+        self.assertAlmostEqual(e['interval_s'], 60.0, places=0)
+        self.feed(w, [900.0 + 60 * i for i in range(1, 5)])
+        self.assertEqual(w.evaluate(1200, self.TH), [])          # already reported today
+        self.assertEqual(len(w.evaluate(900 + 86400, self.TH) + w.evaluate(900 + 86400, self.TH)), 0)
+
+    def test_irregular_few_fast_and_disabled_are_silent(self):
+        import random
+        rnd = random.Random(7)
+        w = fp.BeaconWindow(eval_s=0)
+        t, times = 0.0, []
+        for _ in range(30):
+            t += rnd.uniform(5, 300)
+            times.append(t)
+        self.feed(w, times)
+        self.feed(w, [60.0 * i for i in range(8)], dst='203.0.113.8')        # too few
+        self.feed(w, [2.0 * i for i in range(40)], dst='203.0.113.9')         # faster than 10 s
+        self.assertEqual(w.evaluate(t, self.TH), [])
+        self.feed(w, [t + 60.0 * i for i in range(1, 20)], dst='203.0.113.10')
+        self.assertEqual(w.evaluate(t + 1200, {}), [])                       # host config without D5
+
+    def test_retransmissions_private_and_excluded_nets_ignored(self):
+        w = fp.BeaconWindow(exclude_nets=['198.51.100.0/24'])
+        for i in range(15):
+            w.add(self.VM, 60.0 * i, '203.0.113.7', 443, 5)                  # one ISN: retransmissions
+            w.add(self.VM, 60.0 * i, '10.1.2.3', 443, i)
+            w.add(self.VM, 60.0 * i, '198.51.100.200', 6443, i)
+        self.assertEqual(w.evaluate(900, self.TH), [])
+        self.assertEqual({vm: list(p) for vm, p in w.vms.items()}, {self.VM: [('203.0.113.7', 443)]})
+        for bad in (['198.51.100.0/33'], ['2001:db8::/32'], ['nonsense'], '198.51.100.0/24', [7], None):
+            with self.assertRaises(ValueError, msg=bad):
+                fp.parse_nets(bad)
+
+    def test_old_connections_leave_window_and_pairs_are_capped(self):
+        w = fp.BeaconWindow(seconds=3600, eval_s=0)
+        self.feed(w, [60.0 * i for i in range(15)])
+        self.assertEqual(w.evaluate(10_000, self.TH), [])
+        self.assertEqual((w.vms, w.total), ({}, 0))
+        small = fp.BeaconWindow(cap=2)
+        for i in range(5):
+            small.add(self.VM, 1.0, '203.0.113.%d' % i, 443, i)
+        self.assertEqual(list(small.vms[self.VM]), [('203.0.113.3', 443), ('203.0.113.4', 443)])
+        self.assertEqual(small.total, 2)
+
+    def live(self, interval, hours, w=None, jitter=0.0, start=0.0, isn=0):
+        """Feed a beacon in real time with an evaluation every minute."""
+        import random
+        rnd = random.Random(3)
+        w = w or fp.BeaconWindow()
+        events, nxt, now = [], start, start
+        while now < start + hours * 3600:
+            now += 60
+            while nxt < now:
+                w.add(self.VM, nxt + rnd.uniform(-jitter, jitter), '203.0.113.7', 443, isn)
+                isn += 1
+                nxt += interval
+            events += w.evaluate(now, self.TH)
+        return events
+
+    def test_whole_configured_interval_range_is_detectable(self):
+        for interval in (10, 60, 300, 327, 330, 400, 500, 590, 600):
+            ev = self.live(interval, 3, jitter=interval * 0.05)
+            self.assertEqual(len(ev), 1, interval)
+            self.assertAlmostEqual(ev[0]['interval_s'], interval, delta=interval * 0.02)
+        self.assertEqual(self.live(600, 3)[0]['window_s'], 7320)
+        self.assertEqual(self.live(60, 3)[0]['window_s'], 3600)
+        self.assertEqual(self.live(700, 6), [])                              # above D5_max_interval_s
+
+    def test_history_follows_thresholds(self):
+        self.assertEqual(fp.d5_history_s({}), 7320)
+        self.assertEqual(fp.d5_history_s({'D5_min_conn': 6}), 3720)
+        self.assertEqual(fp.d5_history_s({'D5_min_conn': 12, 'D5_max_interval_s': 60}), 3600)
+
+    def test_clock_stepped_back_does_not_pause_evaluation(self):
+        w = fp.BeaconWindow()
+        self.assertEqual(w.evaluate(100_000, self.TH), [])
+        self.assertEqual(len(self.live(60, 1, w=w)), 1)
+
+    def test_new_frequent_beacon_is_not_hidden_by_older_irregular_traffic(self):
+        import random
+        rnd = random.Random(5)
+        w = fp.BeaconWindow()
+        t, isn = 0.0, 100_000
+        while t < 3600:                                                      # an hour of ordinary use
+            w.add(self.VM, t, '203.0.113.7', 443, isn)
+            t, isn = t + rnd.uniform(1, 400), isn + 1
+        self.assertEqual(w.evaluate(3600, self.TH), [])
+        ev = self.live(120, 1.1, w=w, start=3600.0)
+        self.assertEqual([e['window_s'] for e in ev], [3600])
+        self.assertAlmostEqual(ev[0]['interval_s'], 120, delta=3)
+
+    def test_silent_pairs_are_forgotten(self):
+        w = fp.BeaconWindow()
+        self.feed(w, [600.0 * i for i in range(3)])
+        w.evaluate(1200 + 1079, self.TH)
+        self.assertEqual(w.total, 1)
+        w.evaluate(1200 + 1141, self.TH)
+        self.assertEqual((w.vms, w.total), ({}, 0))
+
+    def test_regular_tail_is_reported_after_the_series_has_ended(self):
+        # The irregular head leaves the last hour only when the pair is long silent.
+        w, events = fp.BeaconWindow(), []
+        times = [0, 5, 7, 200, 230] + [300 + 60 * i for i in range(15)]
+        self.feed(w, times)
+        for now in range(1200, 7200, 60):
+            events += w.evaluate(now, self.TH)
+        self.assertEqual([(e['connections'], e['interval_s']) for e in events], [(15, 60.0)])
+
+    def test_forgetting_silent_pairs_never_hides_a_reportable_one(self):
+        # The longest gap the coefficient of variation allows, at every position.
+        for n in (12, 40, 63):
+            gap = 599 * (1 + 0.1 * (n - 1) ** 0.5) * 0.999
+            rest = (599 * n - gap) / (n - 1)
+            for at in (0, n // 2, n - 1):
+                w, t, events = fp.BeaconWindow(seconds=86400), 0.0, []
+                w.recent = 86400
+                for i in range(n + 1):
+                    w.add(self.VM, t, '203.0.113.7', 443, i)
+                    step = gap if i == at else rest
+                    for s in range(60, int(step) + 1, 60):
+                        events += w.evaluate(t + s, dict(self.TH, D5_min_conn=n + 1))
+                    t += step
+                self.assertEqual([e['connections'] for e in events], [n + 1], (n, at))
+
+    def busy_host(self, rates, beacon, start=5400.0, hours=1.1, scan=0.0):
+        """One-off destinations: {vm: new pairs per hour}, then a beacon of the first VM."""
+        w, events, isn, nxt = fp.BeaconWindow(), [], 0, start
+        due = dict.fromkeys(rates, 0.0)
+        now, end = 0.0, start + hours * 3600
+        while now < end:
+            now += 120
+            for vm, rate in rates.items():
+                due[vm] += rate / 30 + (scan * 120 if vm == self.VM and now > start else 0)
+                for _ in range(int(due[vm])):
+                    isn += 1
+                    w.add(vm, now - 60, '198.%d.%d.%d' % (18 + (isn >> 16), isn >> 8 & 255, isn & 255), 443, isn)
+                due[vm] %= 1
+            while nxt < now:
+                isn += 1
+                w.add(self.VM, nxt, '203.0.113.7', 443, isn)
+                nxt += beacon
+            events += w.evaluate(now, self.TH)
+        return [(e['vm_uuid'], e['dst_ip']) for e in events]
+
+    def test_beacon_is_found_among_one_off_destinations(self):
+        want = [(self.VM, '203.0.113.7')]
+        crowd = {'vm-%d' % i: 45 for i in range(250)}
+        self.assertEqual(self.busy_host({self.VM: 1500, **crowd}, beacon=300), want)
+        self.assertEqual(self.busy_host({self.VM: 0}, beacon=300, scan=20), want)   # a bot scans and calls home
+        self.assertEqual(self.busy_host({self.VM: 0}, beacon=60, scan=100, hours=0.5), want)
+
+    def test_scan_evicts_only_the_scanning_vm(self):
+        w = fp.BeaconWindow(cap=1000, eval_s=0)
+        isn = 0
+        for i in range(13):
+            w.add(self.VM, 600.0 * i, '203.0.113.7', 443, i)
+            for d in range(2000):                                            # 2000 new targets per interval
+                isn += 1
+                w.add('scanner', 600.0 * i + d / 10, '198.51.%d.%d' % (d >> 8, d & 255), 1 + i, isn)
+        self.assertEqual((len(w.vms['scanner']), len(w.vms[self.VM]), w.total), (999, 1, 1000))
+        self.assertEqual([e['vm_uuid'] for e in w.evaluate(7250, self.TH)], [self.VM])
+
+    def test_total_cap_takes_from_the_largest_vm(self):
+        w = fp.BeaconWindow(cap=100)
+        w.add('quiet', 0.0, '203.0.113.7', 443, 1)
+        for d in range(500):
+            for vm in ('scan-1', 'scan-2', 'scan-3'):
+                w.add(vm, 1.0 + d, '198.51.%d.%d' % (d >> 8, d & 255), 22, d)
+        self.assertEqual(w.total, 100)
+        self.assertEqual(w.total, sum(len(p) for p in w.vms.values()))
+        self.assertIn(('203.0.113.7', 443), w.vms['quiet'])
+        self.assertLessEqual(max(len(p) for p in w.vms.values()), 34)
+        w.evaluate(100_000, self.TH)
+        self.assertEqual((w.vms, w.total), ({}, 0))
+
+    def test_interleaved_retransmissions_are_not_connections(self):
+        w = fp.BeaconWindow()
+        for i in range(12):
+            w.add(self.VM, 60.0 * i, '203.0.113.7', 443, i)
+            for back in (1, 3, 7, 15, 31):                  # retransmissions of older SYNs
+                if i * 60 + back < 720 and i:
+                    w.add(self.VM, 60.0 * i + back, '203.0.113.7', 443, i - 1)
+        ev = w.evaluate(720, self.TH)
+        self.assertEqual([e['connections'] for e in ev], [12])
+
+    def test_reports_and_events_are_bounded(self):
+        w = fp.BeaconWindow(cap=50, eval_s=0)
+        for p in range(120):
+            self.feed(w, [60.0 * i for i in range(12)], dst='203.0.113.%d' % (p % 250), port=1000 + p)
+        th = dict(self.TH, D5_max_events=10)
+        self.assertEqual(len(w.evaluate(700, th)), 10)
+        self.assertLessEqual(len(w.reported), 50)
+        self.assertLessEqual(w.total, 50)
+
+    def test_report_eviction_keeps_suppression_of_active_pairs(self):
+        w = fp.BeaconWindow(cap=2, eval_s=0)
+        self.feed(w, [60.0 * i for i in range(12)], dst='203.0.113.1')
+        self.feed(w, [60.0 * i for i in range(12)], dst='203.0.113.2')
+        self.assertEqual(len(w.evaluate(700, self.TH)), 2)
+        self.feed(w, [700.0 + 60 * i for i in range(12)], dst='203.0.113.3')   # evicts pair .2
+        for i in range(12):
+            w.add(self.VM, 700.0 + 60 * i, '203.0.113.1', 443, 5000 + i)       # .1 stays active
+        got = [e['dst_ip'] for e in w.evaluate(1400, self.TH)]
+        got += [e['dst_ip'] for e in w.evaluate(1401, self.TH)]
+        self.assertNotIn('203.0.113.1', got)
+
+    def test_min_conn_above_history_is_capped(self):
+        w = fp.BeaconWindow(max_ts=64)
+        self.feed(w, [10.0 * i for i in range(70)])
+        self.assertEqual(len(w.evaluate(700, dict(self.TH, D5_min_conn=100))), 1)
+
+    def test_ship_row_keeps_destination(self):
+        import json, flow_ship
+        ev = {'detector': 'D5_beaconing', 'vm_uuid': '00000000-0000-0000-0000-000000000001',
+              'dst_ip': '203.0.113.7', 'dst_port': 443, 'ts': 1000}
+        row = flow_ship.event_row(json.dumps(ev).encode())
+        self.assertEqual((row['sid'], row['dst_ip'], row['dst_port']), (100325, '203.0.113.7', 443))
+
+    def test_defaults_and_ship_sid(self):
+        self.assertEqual(fp.DEFAULTS['thresholds']['D5_beacon_cv'], 0.1)
+        import flow_ship
+        self.assertEqual(flow_ship.DETECTOR_SID['D5_beaconing'], 100325)
 
 
 class Libvirt(unittest.TestCase):
@@ -268,6 +583,63 @@ class Config(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=bad):
                     fp.load_config(p)
 
+    def test_thresholds_are_validated(self):
+        good = {'D1_new_conn_rate': 50, 'D5_beacon_cv': 0.1, 'D5_min_conn': 12, 'D5_max_interval_s': 600,
+                'D5_exclude_nets': ['198.51.100.0/24', '203.0.113.9/32'], 'D5_max_events': 5,
+                'service_ports': [22, 25]}
+        off = {'D1_new_conn_rate': None, 'D4_failed_conn_ratio': None, 'D4_min_syn': 0, 'D5_beacon_cv': None,
+               'D5_min_interval_s': 0, 'D6_out_bps': None, 'D6_out_pps': None}
+        bad = ([], {'D5_beacon_cvv': 0.1}, {'D2_distinct_dst': None}, {'D1_new_conn_rate': '50'},
+               {'D1_new_conn_rate': True}, {'D6_out_bps': 0}, {'D6_out_bps': float('nan')},
+               {'D4_failed_conn_ratio': 90}, {'D3_service_fanout': 100},
+               {'service_ports': 22}, {'service_ports': [0]}, {'service_ports': ['22']},
+               {'D5_exclude_nets': '198.51.100.0/24'}, {'D5_exclude_nets': None},
+               {'D5_exclude_nets': ['2001:db8::/32']}, {'D5_exclude_nets': [7]},
+               {'D5_min_interval_s': 601},                              # above the default maximum
+               {'D5_min_conn': 100, 'D5_max_interval_s': 3600})         # days of history: never detectable
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, 'c.json')
+            for th in ({}, good, off, fp.DEFAULTS['thresholds']):
+                p.write_text(json.dumps({'thresholds': th}), encoding='utf-8')
+                self.assertEqual(fp.load_config(p)['thresholds'], th)
+            for th in bad:
+                p.write_text(json.dumps({'thresholds': th}), encoding='utf-8')
+                with self.assertRaises(ValueError, msg=th):
+                    fp.load_config(p)
+
+    def test_bad_configuration_stops_load_but_never_unload(self):
+        pin = '/sys/fs/bpf/cs-public0-flow-none'
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, 'c.json')
+            for bad in ({'thresholds': {'D5_exclude_nets': ['2001:db8::/32']}}, {'thresholds': None},
+                        {'D5_exclude_nets': []}, {'guest_prefix': '../x'}, {'event_cooldown_seconds': None}):
+                p.write_text(json.dumps({'pin_dir': pin, **bad}), encoding='utf-8')
+                with mock.patch.object(fp, 'load_object') as load, self.assertRaises(ValueError, msg=bad):
+                    fp.main(['load', '--config', str(p)])
+                load.assert_not_called()
+                # The real unload() reads /sys/fs/bpf, closed to an unprivileged test run.
+                with mock.patch.object(fp, 'unload', return_value=2) as unload, mock.patch('builtins.print'):
+                    self.assertEqual(fp.main(['unload', '--config', str(p)]), 0)
+                unload.assert_called_once_with(dict(fp.DEFAULTS, pin_dir=pin))
+            p.write_text('{"pin_dir": "/tmp/x"}', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                fp.detach_config(p)
+
+    def test_installer_checks_thresholds_before_touching_the_host(self):
+        import yaml
+        play = yaml.safe_load((Path(__file__).resolve().parents[1] / 'ansible' / 'flow.yml')
+                              .read_text(encoding='utf-8'))[0]
+        names = [t['name'] for t in play['tasks']]
+        at = names.index('Validate the probe configuration with the pinned loader')
+        self.assertLess(at, names.index('Create dedicated directories'))
+        code = play['tasks'][at]['ansible.builtin.command']['argv'][4]
+        module = str(Path(fp.__file__).resolve())
+        for th, rc in ((fp.DEFAULTS['thresholds'], 0), ({'D5_exclude_nets': ['2001:db8::/32']}, 1)):
+            r = subprocess.run([sys.executable, '-I', '-B', '-c', code, module], text=True, capture_output=True,
+                               input=json.dumps({'thresholds': th}))
+            self.assertEqual(r.returncode, rc, r.stderr)
+        self.assertIn('D5_exclude_nets', r.stderr)
+
     def test_metrics_have_no_address_or_vm_labels(self):
         text = fp.metrics_text({'up': ('gauge', 'x', 1),
                                 'events_total': ('counter', 'x', {'D1_new_conn_rate': 2})})
@@ -336,6 +708,107 @@ class Spool(unittest.TestCase):
                 p.write_text(bad, encoding='utf-8')
                 with self.assertRaises(ValueError, msg=bad):
                     fp.load_config(p)
+
+
+@unittest.skipUnless(hasattr(fp.os, 'geteuid'), 'POSIX spool')
+class Cycle(unittest.TestCase):
+    """drain() and cycle() with the kernel replaced by in-memory queues."""
+    VM = '3f1c2d4e-0000-4000-8000-000000000001'
+    TAP = 7
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.wall, self.mono = 1_800_000_000.0, 5_000.0
+        self.queue, self.counters = [], [0] * (len(fp.COUNTER_FIELDS) + len(fp.SVC_NAMES))
+        clock = types.SimpleNamespace(time=lambda: self.wall, monotonic=lambda: self.mono,
+                                      strftime=fp.time.strftime, gmtime=fp.time.gmtime)
+        self.taps = {'vnet1': {'vm_uuid': self.VM, 'vm_name': 'i-2-77-VM', 'mac': None, 'system_vm': False}}
+        for name, value in {
+                'time': clock, 'tai_offset_ns': lambda: 0, 'obj_get': lambda path: os.open(os.devnull, os.O_RDONLY),
+                'prog_id': lambda fd: fd, 'interfaces': lambda: {'vnet1': self.TAP}, 'tap_map': lambda d: dict(self.taps),
+                'map_pop': lambda fd, size: self.queue.pop(0) if size == fp.RECORD.size and self.queue else None,
+                'map_items': lambda fd, k, v: [(struct.pack('<I', self.TAP), fp.COUNTERS.pack(*self.counters))],
+                'clock_state': lambda: (True, 0.01, 0.01)}.items():
+            patch = mock.patch.object(fp, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        cfg = dict(fp.DEFAULTS, spool_dir=str(Path(self.tmp.name, 'spool')), sensor_id='ci',
+                   metrics_file=str(Path(self.tmp.name, 'flow.prom')))
+        self.probe = fp.Probe(cfg)
+        self.addCleanup(self.probe.close)
+        ids = list(self.probe.prog_ids.values())
+        for patch in (mock.patch.object(fp, 'tcx_query', lambda idx, at: ids),
+                      mock.patch.object(self.probe, 'stats', lambda: [0, 0, 0])):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def syn(self, dst, isn):
+        self.queue.append(fp.RECORD.pack(int(self.wall * 1e9), self.TAP, 1, struct.unpack(
+            '<I', fp.socket.inet_aton(dst))[0], isn, 40000, 443, 1, 64, 1, 0, 0))
+
+    def step(self, seconds):
+        self.wall += seconds
+        self.mono += seconds
+
+    def events(self):
+        path = Path(self.probe.cfg['spool_dir'], 'events.jsonl')
+        return [json.loads(x) for x in path.read_text(encoding='utf-8').splitlines()] if path.exists() else []
+
+    def test_beacons_of_one_vm_reach_the_spool_each_with_its_target(self):
+        for i in range(13):                                    # two targets every 10 minutes
+            self.syn('203.0.113.7', 2 * i)
+            self.syn('203.0.113.8', 2 * i + 1)
+            self.syn('192.168.1.1', 1000 + i)
+            self.probe.cycle()
+            self.step(600)
+        got = [(e['detector'], e['vm_uuid'], e['dst_ip'], e['dst_port'], e['interval_s'], e['mode'], e['sensor'])
+               for e in self.events()]
+        self.assertEqual(got, [('D5_beaconing', self.VM, d, 443, 600.0, 'observe', 'ci')
+                               for d in ('203.0.113.7', '203.0.113.8')])
+        self.assertEqual(self.probe.events_total, {'D5_beaconing': 2})
+
+    def volume(self, seconds, bps):
+        for _ in range(seconds):
+            self.counters[fp.COUNTER_FIELDS.index('bytes_out')] += bps // 8
+            self.counters[fp.COUNTER_FIELDS.index('packets_out')] += bps // 8 // 9000
+            self.step(1)
+            self.probe.cycle()
+
+    def test_clock_step_does_not_change_the_volume(self):
+        self.probe.cycle()
+        self.volume(90, 1_300_000_000)                         # 65% of the 2 Gbit/s threshold
+        self.wall -= 45                                        # e.g. a corrected clock
+        self.volume(90, 1_300_000_000)
+        self.wall += 45
+        self.volume(5, 1_300_000_000)
+        self.assertEqual(self.events(), [])
+        self.volume(60, 2_100_000_000)
+        self.assertEqual([(e['detector'], e['measure']) for e in self.events()], [('D6_out_volume', 'bps')])
+
+    def test_volume_sample_time_is_the_moment_of_reading(self):
+        def slow(now, thresholds):                             # evaluation of the other detectors takes 5 s
+            self.mono += self.delay
+            return []
+        self.delay = 0
+        with mock.patch.object(self.probe.window, 'evaluate', slow):
+            self.probe.cycle()
+            self.volume(40, 1_900_000_000)
+            self.delay = 5
+            self.volume(1, 1_900_000_000)
+            self.delay = 0
+            self.volume(5, 1_900_000_000)
+            self.volume(70, 1_900_000_000)
+        self.assertEqual(self.events(), [])
+
+    def test_clock_step_does_not_freeze_the_vm_map(self):
+        self.probe.cycle()
+        self.taps['vnet1'] = dict(self.taps['vnet1'], vm_uuid='next-vm')
+        self.wall -= 3600
+        for _ in range(32):
+            self.step(1)
+            self.probe.cycle()
+        self.assertEqual(self.probe.taps['vnet1']['vm_uuid'], 'next-vm')
 
 
 def dns_query(name, flags=0x0100, qd=1):

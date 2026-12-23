@@ -14,6 +14,19 @@
   detektory zachowania w trybie observe. [Opis](docs/flow-probe.md).
 - Sonda flow: stan okna detektorów D1–D3 ograniczony niezależnie od tempa
   rekordów (zalew SYN nie zwiększa pamięci ani czasu oceny).
+- Sonda flow, D5: cały skonfigurowany zakres odstępów jest wykrywalny. Historia par
+  wynika z progów zamiast stałej godziny, w której połączenia rzadsze niż co ok. 327 s
+  nigdy nie osiągały wymaganej liczby. Jednorazowe cele są szybko zapominane, a przy
+  pełnym limicie parę traci VM, która ma ich najwięcej: skan nie wypiera par spokojnych
+  sąsiadów i ma stały koszt.
+- Sonda flow, D6: licznik obejmuje każdą ramkę VM, w tym IPv6 i dalsze fragmenty IP
+  (zmiana obiektu eBPF, ABI map bez zmian), a cofnięcie zegara hosta nie zawyża wyniku.
+- Sonda flow: progi są sprawdzane przy `load` i w playbooku przed zmianą hosta. Nieznane
+  klucze i wartości, z którymi detektor by nie działał, są odrzucane. `unload` czyta
+  z konfiguracji tylko `pin_dir`.
+- Sonda flow: cofnięcie zegara hosta nie wstrzymuje oceny D5, odświeżania mapy tap → VM
+  ani ponownych zgłoszeń po okresie wyciszenia (poza dobowym wyciszeniem pary D5, które
+  liczy czas rekordów i wydłuża się o wielkość cofnięcia).
 - `flow_ship.py`: wysyłka spoolu sondy do ClickHouse po HTTPS z weryfikacją
   certyfikatu i deterministycznym tokenem deduplikacji partii.
 - Updater IP v6: dopuszczalny wiek publikacji 96 h dla Spamhaus, IPsum i FireHOL
@@ -30,6 +43,15 @@
   konfiguracja może nadal wymieniać `feodo`: updater akceptuje tę nazwę, nie
   pobiera źródła, nie publikuje jego metryk i usuwa jego stan. Zgodny następca
   v7 bez zmiany konfiguracji i bez przerwy w DROP.
+- Czytnik pasywnego DNS v3: przy rotacji `eve.json` najpierw dokańcza
+  zarchiwizowaną generację (`eve.json.1`), dopiero potem czyta nowy inode —
+  wspólny `source_stream` z kolektorem egress. Wcześniej rekordy dopisane do
+  starego pliku między ostatnim odczytem a rotacją ginęły. Licznik
+  `cs_public0_dns_collection_gaps_total{reason="inode_change"}` nadal rośnie
+  o jeden na rotację. Migracja z v2: `tools/dns_reader_upgrade.py` (bez restartu
+  producenta i bez utraty historii). Bundle v3 zawiera bieżący
+  `egress_collector.py`, więc limity cyklu czytnika DNS to 50000 rekordów
+  i 32 MiB (v2 miał 1000 i 2 MiB).
 
 ## 1.1.0 — 2026-11-11
 

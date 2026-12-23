@@ -48,7 +48,8 @@ EVENTS_FILE = 'events.jsonl'
 EVENTS_TABLE = 'public0_events'
 # Wazuh SIDs from the event contract (behaviour detectors of the flow probe).
 DETECTOR_SID = {'D1_new_conn_rate': 100321, 'D2_distinct_dst': 100322, 'D3_service_fanout': 100323,
-                'D4': 100324, 'D4_failed_conn_ratio': 100324, 'D5': 100325, 'D6': 100326, 'D7_dns_ioc': 100327}
+                'D4': 100324, 'D4_failed_conn_ratio': 100324, 'D5': 100325, 'D5_beaconing': 100325, 'D6': 100326, 'D6_out_volume': 100326,
+                'D7_dns_ioc': 100327}
 ZERO_IP = '0.0.0.0'
 
 
@@ -114,6 +115,8 @@ def event_row(raw, sensor_hint=''):
     src_ip, dst_ip, dst_port = ZERO_IP, ZERO_IP, 0
     if detector == 'D7_dns_ioc':
         src_ip, dst_ip, dst_port = ev.get('src_ip') or ZERO_IP, ev.get('resolver_ip') or ZERO_IP, 53
+    elif detector == 'D5_beaconing':
+        dst_ip, dst_port = ev.get('dst_ip') or ZERO_IP, ev.get('dst_port') or 0
     canon = json.dumps(ev, sort_keys=True, separators=(',', ':')).encode()
     return {
         'event_id': hashlib.sha256(canon).hexdigest(),

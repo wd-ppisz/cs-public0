@@ -59,8 +59,15 @@ i SHA256; sam bieżący inode nie wystarcza.
 
 Producent ma niezależne limity 50% jednego CPU, 256MiB RAM i 64MiB na plik.
 Logrotate zmienia nazwę pliku i sygnalizuje tylko producentowi DNS ponowne
-otwarcie, zachowując cztery archiwa. Nie stosuje copytruncate. Kolektor ma
-oddzielne limity 1CPU/384MiB, maksymalnie 1000 rekordów i 2MiB wejścia na cykl.
+otwarcie, zachowując cztery archiwa (`delaycompress`: `eve.json.1` zostaje
+nieskompresowany). Nie stosuje copytruncate. Po rotacji kolektor — tym samym
+`source_stream` co kolektor egress — najpierw dokańcza zarchiwizowaną generację
+od zapisanego kursora, a dopiero potem przechodzi na nowy inode. Rekordy
+dopisane do starego pliku między ostatnim odczytem a rotacją nie giną. Rotacja
+nadal liczy dokładnie jedną lukę `inode_change` (ciągłości nie da się dowieść),
+a ucięta ostatnia linia zamkniętego archiwum to jawna luka `truncated`. Gdy
+archiwum już zniknęło, kolektor zostaje przy samej luce. Kolektor ma oddzielne
+limity 1CPU/384MiB, maksymalnie 50000 rekordów, 32MiB wejścia i 3s na cykl.
 To limity techniczne, nie zmierzona przepustowość. Backlog, braki oryginałów,
 nieznana telemetria lub straty capture oznaczają niepełne pokrycie.
 
@@ -75,6 +82,15 @@ etykietami metryk Prometheusa i nie trafiają do publicznych dowodów testów.
 i konfiguracji. Domyślnie instaluje wyłączone usługi. Odmawia zastąpienia
 działającego profilu lub zmienionych artefaktów; taka aktualizacja wymaga
 kontrolowanej migracji. Nie zmienia konfiguracji, procesu ani reguł sensora inline.
+
+Migracja czytnika na nowy bundle (np. v2 → v3) to `tools/dns_reader_upgrade.py`
+uruchomiony na hoście jako root z pinami SHA256 modułów z zatwierdzonego commita.
+Instaluje nowy, niezmienny katalog obok starego, zatrzymuje tylko timer czytnika
+i podmienia ścieżkę w `cs-public0-dns-ioc.service`. Producent, sensor inline,
+baza stanu i liczniki zostają bez zmian. Bez `--apply` pokazuje plan, a `--rollback`
+wraca do starego bundla. Po powrocie stary czytnik może raz zgłosić lukę
+`inode_change`, jeśli kursor wskazywał archiwum. Powtórzone rekordy odfiltruje
+tabela `seen`.
 
 Przed aktywacją sprawdź źródła feedu, klasy hostów, pamięć i CPU oraz niezależny
 log transport. Najpierw odbierz jeden host: proces producenta, jego InvocationID

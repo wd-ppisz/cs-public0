@@ -181,6 +181,55 @@ class DNSReaderTests(unittest.TestCase):
         dns_ioc.run(self.config,NOW+1)
         self.assertEqual(len(self.rows()),1)
 
+    def flows(self):
+        return sorted(x['flow_id'] for x in self.rows())
+
+    def rotate(self, keep_archive=True):
+        # logrotate create + delaycompress: eve.json.1 stays plain, new inode.
+        archive=Path(str(self.eve)+'.1');self.eve.rename(archive)
+        self.eve.write_bytes(b'')
+        # Unlink only after create: an immediately freed inode can be reused.
+        if not keep_archive:archive.unlink()
+
+    def flow(self, number):
+        row=event();row['flow_id']=number;return row
+
+    def test_rotation_drains_records_appended_to_old_generation(self):
+        self.append(self.flow(1),self.stats())
+        self.assertTrue(dns_ioc.run(self.config,NOW)['success'])
+        # Written after the last read, just before logrotate renames the file.
+        self.append(self.flow(2),self.flow(3))
+        self.rotate();self.append(self.flow(4),self.stats())
+        self.assertTrue(dns_ioc.run(self.config,NOW+5)['success'])
+        self.assertEqual(self.flows(),[1,2,3])
+        self.assertNotEqual(self.metrics()['cs_public0_dns_backlog_bytes'],'0')
+        self.assertTrue(dns_ioc.run(self.config,NOW+10)['success'])
+        self.assertEqual(self.flows(),[1,2,3,4])
+        metrics=self.metrics()
+        self.assertEqual(metrics['cs_public0_dns_backlog_bytes'],'0')
+        # One rotation remains exactly one inode_change gap (Grafana bridge).
+        self.assertEqual(metrics['cs_public0_dns_collection_gaps_total{reason="inode_change"}'],'1')
+        self.assertEqual(metrics['cs_public0_dns_collection_gaps_total{reason="fingerprint_changed"}'],'0')
+        self.assertTrue(dns_ioc.run(self.config,NOW+15)['success'])
+        self.assertEqual(self.flows(),[1,2,3,4])
+
+    def test_rotation_without_retained_archive_records_one_gap(self):
+        self.append(self.flow(1),self.stats());dns_ioc.run(self.config,NOW)
+        self.append(self.flow(2));self.rotate(keep_archive=False);self.append(self.flow(3))
+        self.assertTrue(dns_ioc.run(self.config,NOW+5)['success'])
+        self.assertEqual(self.flows(),[1,3])
+        self.assertEqual(self.metrics()['cs_public0_dns_collection_gaps_total{reason="inode_change"}'],'1')
+
+    def test_torn_tail_of_closed_archive_is_explicit_loss(self):
+        self.append(self.flow(1),self.stats());dns_ioc.run(self.config,NOW)
+        with self.eve.open('ab') as out:out.write(json.dumps(self.flow(2)).encode()[:30])
+        self.rotate();self.append(self.flow(3))
+        dns_ioc.run(self.config,NOW+5);dns_ioc.run(self.config,NOW+10)
+        self.assertEqual(self.flows(),[1,3])
+        metrics=self.metrics()
+        self.assertEqual(metrics['cs_public0_dns_records_total{outcome="partial"}'],'1')
+        self.assertEqual(metrics['cs_public0_dns_collection_gaps_total{reason="truncated"}'],'1')
+
     def test_expired_catalog_holds_input_then_resumes_without_fake_clean(self):
         self.feed(expires_unix=NOW-1);self.append(event(),self.stats())
         self.assertFalse(dns_ioc.run(self.config,NOW)['success'])
