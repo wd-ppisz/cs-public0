@@ -617,11 +617,10 @@ class Config(unittest.TestCase):
                 with mock.patch.object(fp, 'load_object') as load, self.assertRaises(ValueError, msg=bad):
                     fp.main(['load', '--config', str(p)])
                 load.assert_not_called()
-                with mock.patch.object(fp, 'tai_offset_ns', return_value=0), \
-                        mock.patch.object(fp, 'interfaces', return_value={}), mock.patch('builtins.print') as out:
+                # The real unload() reads /sys/fs/bpf, closed to an unprivileged test run.
+                with mock.patch.object(fp, 'unload', return_value=2) as unload, mock.patch('builtins.print'):
                     self.assertEqual(fp.main(['unload', '--config', str(p)]), 0)
-                out.assert_called_once_with('{"detached": 0}')
-                self.assertEqual(fp.detach_config(p)['pin_dir'], pin)
+                unload.assert_called_once_with(dict(fp.DEFAULTS, pin_dir=pin))
             p.write_text('{"pin_dir": "/tmp/x"}', encoding='utf-8')
             with self.assertRaises(ValueError):
                 fp.detach_config(p)
