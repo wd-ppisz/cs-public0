@@ -96,12 +96,12 @@ groups:
           summary: 'Scan detector is not running on {{ $labels.instance }}'
           description: 'The scan detector stopped or stopped publishing metrics. New scanners are not blocked; running blocks expire by their TTL.'
       - alert: CsPublic0ScanInputOrTableMissing
-        expr: cs_public0_scan_eve_available == 0 or cs_public0_scan_kernel_table_conforms == 0 or sum without (class) (increase(cs_public0_scan_flows_total[10m])) == 0
+        expr: cs_public0_scan_eve_available == 0 or cs_public0_scan_kernel_table_conforms == 0 or (sum without (class) (increase(cs_public0_scan_flows_total[10m])) == 0 unless on(job, instance) (sum by (job, instance) (increase(cs_public0_nft_packets_total[10m])) == 0 and on(job, instance) max by (job, instance) (time() - cs_public0_last_publish_unix_seconds) < 60))
         for: 5m
         labels: {severity: warning}
         annotations:
           summary: 'Scan detector lost its EVE input or exact kernel table on {{ $labels.instance }}'
-          description: 'The EVE file is missing or gets no new flow records, or the table differs. Check the Suricata EVE path and that it writes the flow type and run scan_detector.py verify for the own bridge table cs_public0_scan.'
+          description: 'The EVE file is missing or gets no new flow records (fine only when fresh sensor metrics show no packets), or the table differs. Check the Suricata EVE path and that it writes the flow type and run scan_detector.py verify for the own bridge table cs_public0_scan.'
       - alert: CsPublic0ScanSafetyFuse
         expr: increase(cs_public0_scan_rate_limited_total[10m]) > 0 or increase(cs_public0_scan_set_full_total[10m]) > 0 or increase(cs_public0_scan_kernel_errors_total[10m]) > 0 or increase(cs_public0_scan_event_errors_total[10m]) > 0
         for: 0s

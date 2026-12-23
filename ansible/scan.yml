@@ -268,7 +268,7 @@
               - -B
               - -c
               - |
-                import json, pathlib, subprocess, sys, time
+                import datetime, json, pathlib, subprocess, sys, time
                 p = json.load(sys.stdin)
                 tool = ['/usr/bin/python3', '-I', '-B', p['bundle'] + '/scan_detector.py']
                 enforcing = '1' if p['mode'] == 'enforce' else '0'
@@ -276,8 +276,43 @@
                 begin = time.time()
                 want = {'up': '1', 'eve_available': '1', 'kernel_table_present': '1', 'kernel_table_conforms': '1',
                         'enforcing': enforcing}
+                eve = pathlib.Path(p['eve'])
+
+                def position():
+                    try:
+                        s = eve.stat()
+                    except OSError:
+                        return None, 0
+                    return (s.st_dev, s.st_ino), s.st_size
+
+                def idle(start):
+                    # A bridge without any workload forwards nothing. The sensor proves it: its last
+                    # `stats` record before this window and all later ones show the same packet count.
+                    if start[0] is None or position()[0] != start[0] or position()[1] - start[1] > 32 << 20:
+                        return False
+                    seen, at_byte = [], max(0, start[1] - (1 << 20))
+                    with eve.open('rb') as f:
+                        f.seek(at_byte)
+                        for line in f:
+                            before, at_byte = at_byte < start[1], at_byte + len(line)
+                            try:
+                                d = json.loads(line)
+                                if d.get('event_type') == 'flow' and not before:
+                                    return False
+                                if d.get('event_type') == 'stats':
+                                    at = datetime.datetime.strptime(d['timestamp'], '%Y-%m-%dT%H:%M:%S.%f%z')
+                                    if before:
+                                        seen.clear()  # keep only the last one as the baseline
+                                    seen.append((at.timestamp(), int(d['stats']['decoder']['pkts'])))
+                            except (ValueError, KeyError, TypeError, AttributeError):
+                                continue  # the first or the last line may be cut
+                    return (len(seen) > 1 and seen[0][0] <= begin and len({n for _, n in seen}) == 1
+                            and seen[-1][0] - seen[0][0] >= 30 and abs(time.time() - seen[-1][0]) <= 35)
+
+                start = position()
                 deadline = begin + 75
-                while time.time() < deadline:
+                while True:
+                    late = time.time() >= deadline
                     active = subprocess.run(['systemctl', 'is-active', '--quiet', 'cs-public0-scan.service']).returncode == 0
                     try:
                         text = pathlib.Path(p['metrics']).read_text(encoding='utf-8')
@@ -289,20 +324,22 @@
                     flows = sum(float(v) for k, v in vals.items() if k.startswith('cs_public0_scan_flows_total'))
                     # Fresh metrics of a process started after the last file change, which reads EVE.
                     if (active and all(vals.get('cs_public0_scan_' + k) == v for k, v in want.items())
-                            and num('last_write_timestamp_seconds') >= begin and flows > 0
-                            and num('start_timestamp_seconds') >= newest):
+                            and num('last_write_timestamp_seconds') >= begin
+                            and num('start_timestamp_seconds') >= newest
+                            and (flows > 0 or late and num('eve_lines_total') > 0 and idle(start))):
                         # Independent readback: exact rules for the mode (enforce = one drop, observe = none).
                         subprocess.run(tool + ['verify', '--config', p['config']], check=True)
-                        print(json.dumps({k: v for k, v in vals.items() if k.startswith('cs_public0_scan_flows_total')}))
+                        print(json.dumps({'idle_bridge': flows == 0, **{
+                            k: v for k, v in vals.items() if k.startswith('cs_public0_scan_flows_total')}}))
                         break
+                    if late:
+                        raise SystemExit('no fresh metrics with the requested mode, new EVE flow records (or proof of an '
+                                         'idle bridge) and an exact kernel table within 75 s')
                     time.sleep(3)
-                else:
-                    raise SystemExit('no fresh metrics with the requested mode, new EVE flow records and an exact kernel '
-                                     'table within 75 s')
             stdin: >-
               {{ {'metrics': cs_public0_scan_configuration.metrics_file, 'mode': cs_public0_scan_configuration.mode,
                   'bundle': cs_public0_scan_bundle, 'config': cs_public0_scan_config_file,
-                  'files': cs_public0_scan_files} | to_json }}
+                  'eve': cs_public0_scan_configuration.eve_file, 'files': cs_public0_scan_files} | to_json }}
           changed_when: false
       rescue:
         - name: Stop the detector that was not accepted

@@ -1,9 +1,13 @@
 """Validate the deployed configuration, not just the template source text."""
+import datetime
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 import stat
+import tempfile
 from unittest.mock import patch
 import re
 import unittest
@@ -136,6 +140,71 @@ class Templates(unittest.TestCase):
         self.assertNotIn('or vector(0)', expr)
         self.assertIn('unless on(job, instance, bridge, queue)', expr)
         self.assertIn('time() - cs_public0_last_publish_unix_seconds', expr)
+
+
+class ScanAcceptance(unittest.TestCase):
+    """Runs the acceptance script of ansible/scan.yml with a fake clock and an EVE file."""
+
+    def accept(self, *, packets, flow_metric=0, flow_record=False, lines=80, stats_until=75, conforms=1, rotate=False):
+        block = next(t for t in yaml.safe_load((ROOT / 'ansible/scan.yml').read_text())[0]['tasks']
+                     if t['name'] == 'Activate and accept the detector, or withdraw it')['block']
+        script = next(t for t in block if t['name'].startswith('Require positive'))['ansible.builtin.command']['argv'][-1]
+        begin = 1_800_000_000.0
+        clock = [begin]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            eve, metrics, code = tmp / 'eve.json', tmp / 'scan.prom', tmp / 'code.py'
+            code.write_text('')
+            os.utime(code, (begin - 60, begin - 60))
+            eve.write_text('{"event_type":"flow"}\n{"event_type":"stats","cut')
+
+            def tick(seconds=0):
+                clock[0] += seconds
+                age = clock[0] - begin
+                names = {'up': 1, 'eve_available': 1, 'kernel_table_present': 1, 'kernel_table_conforms': conforms,
+                         'enforcing': 1, 'last_write_timestamp_seconds': clock[0], 'start_timestamp_seconds': begin - 5,
+                         'eve_lines_total': lines, 'flows_total{class="failed"}': flow_metric}
+                metrics.write_text(''.join(f'cs_public0_scan_{k} {v}\n' for k, v in names.items()))
+                if rotate and age == 30:
+                    eve.rename(tmp / 'eve.json.1')
+                    eve.write_text('')
+                if age <= stats_until:
+                    at = datetime.datetime.fromtimestamp(clock[0], datetime.timezone.utc)
+                    with eve.open('a') as f:
+                        f.write('\n' + json.dumps({'timestamp': at.strftime('%Y-%m-%dT%H:%M:%S.%f+0000'),
+                                'event_type': 'stats', 'stats': {'decoder': {'pkts': packets(age)}}}) + '\n')
+                        if flow_record and age == 30:
+                            f.write('{"event_type":"flow"}\n')
+
+            tick()
+            given = json.dumps({'metrics': str(metrics), 'mode': 'enforce', 'bundle': 'b', 'config': 'c',
+                                'eve': str(eve), 'files': [str(code)]})
+            with patch('sys.stdin', io.StringIO(given)), patch('time.time', lambda: clock[0]), \
+                    patch('time.sleep', tick), patch('subprocess.run', return_value=SimpleNamespace(returncode=0)), \
+                    patch('sys.stdout', io.StringIO()) as out:
+                exec(compile(script, 'scan.yml', 'exec'), {'__name__': 'accept'})
+            return json.loads(out.getvalue())['idle_bridge'], clock[0] - begin
+
+    def test_flows_are_accepted_at_once(self):
+        self.assertEqual(self.accept(packets=lambda age: age, flow_metric=5), (False, 0))
+
+    def test_idle_bridge_is_accepted_after_the_whole_window(self):
+        idle, waited = self.accept(packets=lambda age: 207860)
+        self.assertTrue(idle)
+        self.assertGreaterEqual(waited, 75)
+
+    def test_blind_detector_is_refused(self):
+        for name, case in {
+                'packets without flow records': {'packets': lambda age: age},
+                'packet before the first new statistics': {'packets': lambda age: int(age > 0)},
+                'one late packet': {'packets': lambda age: int(age > 70)},
+                'flow record the detector did not count': {'packets': lambda age: 7, 'flow_record': True},
+                'detector reads nothing': {'packets': lambda age: 7, 'lines': 0},
+                'sensor stopped writing': {'packets': lambda age: 7, 'stats_until': 36},
+                'rotated file': {'packets': lambda age: 7, 'rotate': True},
+                'table differs': {'packets': lambda age: 7, 'conforms': 0}}.items():
+            with self.subTest(name), self.assertRaises(SystemExit):
+                self.accept(**case)
 
 
 if __name__ == '__main__':
