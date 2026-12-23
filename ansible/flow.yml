@@ -62,6 +62,30 @@
       loop_control:
         label: "{{ item.item.key }}"
 
+    # The loader refuses a bad configuration only after a restart, with the old
+    # probe already gone; run the same check while it still works.
+    - name: Validate the probe configuration with the pinned loader
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - -I
+          - -B
+          - -c
+          - |
+            import importlib.util, json, pathlib, sys, tempfile
+            spec = importlib.util.spec_from_file_location('flow_probe', sys.argv[1])
+            probe = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(probe)
+            with tempfile.TemporaryDirectory() as d:
+                path = pathlib.Path(d, 'flow.json')
+                path.write_text(json.dumps(json.load(sys.stdin)), encoding='utf-8')
+                probe.load_config(path)
+          - "{{ cs_public0_flow_source }}/flow_probe.py"
+        stdin: "{{ cs_public0_flow_configuration | to_json }}"
+      delegate_to: localhost
+      become: false
+      changed_when: false
+
     - name: Refuse unsupported kernels, missing tools and foreign bundle files
       ansible.builtin.command:
         argv:

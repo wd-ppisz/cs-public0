@@ -4,8 +4,9 @@ Two private network namespaces are created: "host" holds a veth end named like
 a guest tap and runs the probe; "guest" holds the peer. Nothing listens in the
 host namespace, so every guest connection receives RST regardless of services
 on the runner. The test checks TCX attach, records with the right tuple and
-ISN, RST counters, idempotent reconcile, stale-attachment removal, private
-spool permissions, no addresses in metrics and detach of own programs only.
+ISN, RST counters, volume counters of IPv6 and fragmented datagrams, idempotent
+reconcile, stale-attachment removal, private spool permissions, no addresses in
+metrics and detach of own programs only.
 Exit 77 = prerequisites unavailable (not a pass).
 
 Usage: sudo FLOW_OBJECT=/path/flow_probe.o python3 tests/integration/flow.py
@@ -28,6 +29,7 @@ NS_HOST, NS_GUEST = 'csp0flowhost', 'csp0flowguest'
 TAP, PEER = 'vnettest0', 'gethtest0'
 PIN = '/sys/fs/bpf/cs-public0-flow-test'
 HOST_IP, GUEST_IP = '192.0.2.1', '192.0.2.2'
+HOST_IP6, GUEST_IP6 = '2001:db8::1', '2001:db8::2'
 PORTS = (22, 25, 2222)
 
 
@@ -39,6 +41,19 @@ def cleanup():
     for ns in (NS_HOST, NS_GUEST):
         sh('ip', 'netns', 'del', ns, check=False)
     shutil.rmtree(PIN, ignore_errors=True)
+
+
+def counters(probe, idx):
+    items = fp.map_items(probe.map_fd['flow_counters'], 4, fp.COUNTERS.size)
+    return {int.from_bytes(k, 'little'): fp.decode_counters(v) for k, v in items}[idx]
+
+
+def send_udp(family, addr, size, count):
+    sh('ip', 'netns', 'exec', NS_GUEST, sys.executable, '-c',
+       'import socket,sys\ns=socket.socket(getattr(socket,sys.argv[1]),socket.SOCK_DGRAM)\n'
+       'for _ in range(int(sys.argv[4])): s.sendto(b"x"*int(sys.argv[3]),(sys.argv[2],9999))',
+       family, addr, str(size), str(count))
+    time.sleep(0.2)
 
 
 def inner(tmp):
@@ -76,13 +91,24 @@ def inner(tmp):
         assert all(r['iface'] == TAP and r['ttl'] == 64 and r['isn'] for r in rows), rows
         assert abs(rows[0]['ts_ns'] / 1e9 - time.time()) < 60, 'wall clock conversion'
 
-        items = fp.map_items(probe.map_fd['flow_counters'], 4, fp.COUNTERS.size)
-        ctr = {int.from_bytes(k, 'little'): fp.decode_counters(v) for k, v in items}[idx]
+        ctr = counters(probe, idx)
         assert ctr['syn_out'] >= 3 and ctr['rst_in'] >= 3, ctr
         assert ctr['svc_syn']['ssh'] >= 1 and ctr['svc_syn']['smtp'] >= 1, ctr
         prom = Path(cfg['metrics_file']).read_text(encoding='utf-8')
         assert 'cs_public0_flow_attachments 2' in prom and GUEST_IP not in prom, prom
         assert 'cs_public0_flow_clock_synced' in prom and 'cs_public0_flow_dns_catalog_fresh 1' in prom, prom
+
+        # D6 volume: every frame counts, not only IPv4 with a transport header.
+        # 1000 B over IPv6 = 1062 B on the wire; 8000 B over IPv4 = 6 fragments
+        # with 8008 B of UDP and 6 x 34 B of headers. ND and ARP may add a few frames.
+        for family, addr, size, count, frames, octets in (
+                ('AF_INET6', HOST_IP6, 1000, 5, 5, 5 * 1062), ('AF_INET', HOST_IP, 8000, 5, 30, 5 * 8212)):
+            before = counters(probe, idx)
+            send_udp(family, addr, size, count)
+            after = counters(probe, idx)
+            sent = {k: after[k] - before[k] for k in ('packets_out', 'bytes_out', 'syn_out')}
+            assert frames <= sent['packets_out'] <= frames + 20, (family, sent)
+            assert octets <= sent['bytes_out'] <= octets + 2000 and sent['syn_out'] == 0, (family, sent)
 
         # D7: guest DNS questions; only the catalog match is retained.
         for name in ('bad.example', 'good.example', 'Bad.Example'):
@@ -148,6 +174,8 @@ def main():
         sh('ip', '-n', NS_GUEST, 'addr', 'add', f'{GUEST_IP}/24', 'dev', PEER)
         for ns, dev in ((NS_HOST, TAP), (NS_GUEST, PEER), (NS_HOST, 'lo'), (NS_GUEST, 'lo')):
             sh('ip', '-n', ns, 'link', 'set', dev, 'up')
+        sh('ip', '-n', NS_HOST, 'addr', 'add', f'{HOST_IP6}/64', 'dev', TAP, 'nodad')
+        sh('ip', '-n', NS_GUEST, 'addr', 'add', f'{GUEST_IP6}/64', 'dev', PEER, 'nodad')
         r = subprocess.run(['ip', 'netns', 'exec', NS_HOST, sys.executable, '-B', str(HERE),
                             '--inner', str(tmp)], text=True)
         return r.returncode
