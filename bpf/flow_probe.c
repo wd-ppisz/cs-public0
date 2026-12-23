@@ -75,8 +75,10 @@ struct dns_record {
 _Static_assert(sizeof(struct dns_record) == 160, "dns_record ABI");
 
 struct if_counters {
+	/* Volume: every frame leaving the guest, whatever the protocol. */
 	__u64 packets_out;
 	__u64 bytes_out;
+	/* The rest: IPv4 with a transport header only. */
 	__u64 syn_out;
 	__u64 udp_out;
 	__u64 synack_in;
@@ -239,15 +241,16 @@ static __always_inline int observe_out(struct __sk_buff *skb, __u8 side)
 	struct iphdr *ip;
 	void *l4;
 
-	ip = ipv4(skb, &l4);
-	if (!ip) {
-		stat_inc(1);
-		return TCX_NEXT;
-	}
+	/* Count before parsing: IPv6 and non-first IP fragments are volume too. */
 	c = side == SIDE_GUEST ? counters(skb->ifindex) : NULL;
 	if (c) {
 		__sync_fetch_and_add(&c->packets_out, 1);
 		__sync_fetch_and_add(&c->bytes_out, skb->len);
+	}
+	ip = ipv4(skb, &l4);
+	if (!ip) {
+		stat_inc(1);
+		return TCX_NEXT;
 	}
 	if (ip->protocol == IPPROTO_UDP) {
 		if (c)

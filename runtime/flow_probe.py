@@ -13,8 +13,11 @@ their pinned file descriptors, preserving other TCX attachments.
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import ctypes
+import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -466,11 +469,14 @@ class FailWindow:
     SYNs from the last `grace` seconds are not judged yet (their replies may still
     be on the way); replies are counted over the whole window.
 
-    D6 reuses the same per-tap deltas of `packets_out`/`bytes_out` (everything the
-    VM sends, private destinations included): the average packet and bit rate over
-    the last `seconds`, each delta spread evenly over the seconds of its sampling
-    interval. A window shortened by lost continuity only lowers the rate,
-    so it can miss, never invent, an event."""
+    D6 reuses the same per-tap deltas of `packets_out`/`bytes_out` (every frame the
+    VM sends: IPv4 with all fragments, IPv6 and the rest, private destinations
+    included): the average packet and bit rate over the last `seconds`, each delta
+    spread evenly over the seconds of its sampling interval. A window shortened by
+    lost continuity only lowers the rate, so it can miss, never invent, an event.
+
+    `now_s` is a monotonic clock: the counters carry no timestamps, and a wall
+    clock stepped back would put two periods into the same seconds."""
 
     def __init__(self, seconds=60, grace=5, max_gap=30):
         self.seconds = seconds
@@ -578,18 +584,12 @@ def _ip_int(value):
 
 def parse_nets(nets):
     """IPv4 CIDR strings -> [(network int, mask int)]; ValueError on a bad entry."""
+    if not isinstance(nets, (list, tuple)) or not all(isinstance(n, str) for n in nets):
+        raise ValueError('networks must be a list of IPv4 CIDR strings')
     out = []
     for net in nets:
-        addr, _, bits = str(net).partition('/')
-        n = int(bits) if bits else 32
-        if not 0 <= n <= 32:
-            raise ValueError(f'bad network: {net}')
-        try:
-            base = _ip_int(addr)
-        except OSError:
-            raise ValueError(f'bad network: {net}') from None
-        mask = (0xFFFFFFFF << (32 - n)) & 0xFFFFFFFF
-        out.append((base & mask, mask))
+        n = ipaddress.IPv4Network(net, strict=False)   # AddressValueError is a ValueError
+        out.append((int(n.network_address), int(n.netmask)))
     return out
 
 
@@ -598,31 +598,54 @@ D5_ALWAYS_EXCLUDED = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0
                       '127.0.0.0/8', '169.254.0.0/16')
 
 
+D5_RECENT_S = 3600           # a pair frequent enough is judged on its last hour
+D5_HISTORY_MAX_S = 86400     # connection history the probe may be asked to keep
+
+
+def d5_history_s(thresholds):
+    """Seconds of history needed to see `D5_min_conn` connections of the slowest
+    reportable beacon (`D5_max_interval_s`), with a margin for evaluation delay."""
+    d = DEFAULTS['thresholds']
+    conn = max(int(thresholds.get('D5_min_conn', d['D5_min_conn'])), 3)
+    slowest = float(thresholds.get('D5_max_interval_s', d['D5_max_interval_s']))
+    return max(D5_RECENT_S, math.ceil(conn * slowest) + 120)
+
+
 class BeaconWindow:
     """D5: regular connections of a VM to the same public destination (C2 beaconing).
 
     Per (vm, dst, dport) the start times of distinct TCP connections (a SYN with
     the ISN of the previous one is a retransmission, not a connection) over the
-    last `seconds`, at most `max_ts` each. A pair is reported when it has at
-    least `D5_min_conn` connections, a mean interval within
+    last `seconds` (see `d5_history_s`), at most `max_ts` each. A pair is reported
+    when it has at least `D5_min_conn` connections, a mean interval within
     [`D5_min_interval_s`, `D5_max_interval_s`] and a coefficient of variation of
     the intervals <= `D5_beacon_cv`; then not again for `report_s` (one event a
-    day for a steady legitimate poller). Private ranges and `D5_exclude_nets`
-    (e.g. the operator's own public pool) are ignored. The number of tracked
-    pairs is capped (least recently seen evicted), so a scan costs constant
-    memory; evaluation runs at most every `eval_s` seconds."""
+    day for a steady legitimate poller). A pair with `D5_min_conn` connections in
+    the last hour is judged on that hour, only a slower one on the whole history:
+    older traffic never hides a frequent beacon that has just become regular.
 
-    def __init__(self, seconds=3600, cap=16384, max_ts=64, report_s=86400, eval_s=60,
-                 exclude_nets=()):
+    Private ranges and `D5_exclude_nets` (e.g. the operator's own public pool) are
+    ignored. A pair with fewer than `D5_min_conn` connections is forgotten once it
+    has been silent for longer than the coefficient of variation allows (`idle_s`):
+    no reportable series can contain such a gap, and one-off destinations do not
+    fill the cap. At the cap the VM with the most pairs loses its least recently
+    seen one, so a scan costs constant memory and time and does not push out the
+    pairs of quiet neighbours. Evaluation runs at most every `eval_s` seconds."""
+
+    def __init__(self, seconds=7320, cap=16384, max_ts=64, report_s=86400, eval_s=60, exclude_nets=()):
         self.seconds = seconds
+        self.recent = min(seconds, D5_RECENT_S)
         self.cap = cap
         self.max_ts = max_ts
         self.report_s = report_s
         self.eval_s = eval_s
         self.exclude = parse_nets(D5_ALWAYS_EXCLUDED + tuple(exclude_nets))
-        self.pairs = {}     # (vm, dst, dport) -> {isn: first seen ts}, insertion ordered
+        # vm -> OrderedDict {(dst, dport): {isn: first seen ts}}, least recently seen
+        # first. A plain dict would rescan its deleted head on every eviction.
+        self.vms = {}
+        self.total = 0      # pairs of all VMs
         self.reported = {}  # (vm, dst, dport) -> time of the last event, oldest first
-        self.next_eval = 0.0
+        self.last_eval = float('-inf')
 
     def excluded(self, dst):
         try:
@@ -634,24 +657,40 @@ class BeaconWindow:
     def add(self, vm, ts_s, dst, dport, isn):
         if self.excluded(dst):
             return
-        key = (vm, dst, dport)
-        st = self.pairs.pop(key, None)       # re-insert: dict order = last seen
+        pairs = self.vms.get(vm)
+        if pairs is None:
+            pairs = self.vms[vm] = OrderedDict()
+        key = (dst, dport)
+        st = pairs.get(key)
         if st is None:
-            if len(self.pairs) >= self.cap:
-                del self.pairs[next(iter(self.pairs))]
-            st = {}
-        self.pairs[key] = st
+            if self.total >= self.cap:
+                max(self.vms.values(), key=len).popitem(last=False)
+                self.total -= 1
+            st = pairs[key] = {}
+            self.total += 1
+        else:
+            pairs.move_to_end(key)
         if isn in st:
             return                           # retransmission of a known connection
         st[isn] = ts_s
         if len(st) > self.max_ts:
             del st[next(iter(st))]
 
+    def idle_s(self, limit, hi):
+        """Longest gap possible in a reportable pair. Among n gaps with mean m <= hi
+        and a coefficient of variation <= limit none exceeds m * (1 + limit * sqrt(n))."""
+        return hi * (1 + limit * self.max_ts ** 0.5)
+
+    def _forget_report(self):
+        """Evict the oldest report of a pair no longer tracked; one always exists,
+        since all reported pairs plus the one being reported exceed `cap`."""
+        del self.reported[next(k for k in self.reported if k[1:] not in self.vms.get(k[0], ()))]
+
     def evaluate(self, now_s, thresholds):
         limit = thresholds.get('D5_beacon_cv')
-        if now_s < self.next_eval:
+        if abs(now_s - self.last_eval) < self.eval_s:   # a clock stepped back must not pause D5
             return []
-        self.next_eval = now_s + self.eval_s
+        self.last_eval = now_s
         cutoff = now_s - self.seconds
         for key in [k for k, at in self.reported.items() if at <= now_s - self.report_s]:
             del self.reported[key]
@@ -660,31 +699,40 @@ class BeaconWindow:
         min_conn = min(max(int(thresholds.get('D5_min_conn', d['D5_min_conn'])), 3), self.max_ts)
         lo = float(thresholds.get('D5_min_interval_s', d['D5_min_interval_s']))
         hi = float(thresholds.get('D5_max_interval_s', d['D5_max_interval_s']))
+        silent = now_s - (self.seconds if limit is None else self.idle_s(limit, hi))
         events = []
-        for key, st in list(self.pairs.items()):
-            for isn in [i for i, t in st.items() if t < cutoff]:
-                del st[isn]
-            if not st:
-                del self.pairs[key]
-                continue
-            if limit is None or len(st) < min_conn or key in self.reported or len(events) >= max_events:
-                continue
-            ts = sorted(st.values())             # CPUs may deliver records slightly out of order
-            gaps = [b - a for a, b in zip(ts, ts[1:])]
-            mean = sum(gaps) / len(gaps)
-            if not lo <= mean <= hi:
-                continue
-            cv = (sum((g - mean) ** 2 for g in gaps) / len(gaps)) ** 0.5 / mean
-            if cv <= limit:
+        for vm, pairs in list(self.vms.items()):
+            for pair, st in list(pairs.items()):
+                for isn in [i for i, t in st.items() if t < cutoff]:
+                    del st[isn]
+                if not st or len(st) < min_conn and next(reversed(st.values())) < silent:
+                    del pairs[pair]
+                    self.total -= 1
+                    continue
+                key = (vm, *pair)
+                if limit is None or len(st) < min_conn or key in self.reported or len(events) >= max_events:
+                    continue
+                ts = sorted(st.values())         # CPUs may deliver records slightly out of order
+                window = self.seconds
+                recent = [t for t in ts if t >= now_s - self.recent]
+                if len(recent) >= min_conn:
+                    ts, window = recent, self.recent
+                gaps = [b - a for a, b in zip(ts, ts[1:])]
+                mean = sum(gaps) / len(gaps)
+                if not lo <= mean <= hi:
+                    continue
+                cv = (sum((g - mean) ** 2 for g in gaps) / len(gaps)) ** 0.5 / mean
+                if cv > limit:
+                    continue
                 if len(self.reported) >= self.cap:
-                    # Evict the oldest report of a pair no longer tracked; one always
-                    # exists, since all reported pairs plus this one exceed `cap`.
-                    del self.reported[next(k for k in self.reported if k not in self.pairs)]
+                    self._forget_report()
                 self.reported[key] = now_s
-                events.append({'detector': 'D5_beaconing', 'vm_uuid': key[0], 'dst_ip': key[1],
-                               'dst_port': key[2], 'value': round(cv, 4), 'threshold': limit,
+                events.append({'detector': 'D5_beaconing', 'vm_uuid': vm, 'dst_ip': pair[0],
+                               'dst_port': pair[1], 'value': round(cv, 4), 'threshold': limit,
                                'interval_s': round(mean, 1), 'connections': len(ts),
-                               'window_s': self.seconds})
+                               'window_s': window})
+            if not pairs:
+                del self.vms[vm]
         return events
 
 
@@ -711,16 +759,56 @@ DEFAULTS = {
                    'service_ports': [22, 23, 25, 445, 3389, 5900],
                    # D4: >= 90% of at least 300 own SYNs in 60 s without a SYN-ACK.
                    'D4_failed_conn_ratio': 0.9, 'D4_min_syn': 300,
-                   # D6: average over 60 s of everything the VM sends (private
-                   # destinations included): 2 Gbit/s or 100k packets/s.
+                   # D6: average over 60 s of every frame the VM sends (IPv6 and
+                   # private destinations included): 2 Gbit/s or 100k packets/s.
                    'D6_out_bps': 2_000_000_000, 'D6_out_pps': 100_000,
-                   # D5: >= 12 connections to one public dst:port in 1 h, mean interval
+                   # D5: >= 12 connections to one public dst:port, mean interval
                    # 10-600 s, coefficient of variation of the intervals <= 0.1.
+                   # The history kept follows from these values (d5_history_s).
                    'D5_beacon_cv': 0.1, 'D5_min_conn': 12, 'D5_min_interval_s': 10,
                    'D5_max_interval_s': 600, 'D5_exclude_nets': []},
 }
 POSITIVE = ('record_budget_per_cycle', 'spool_max_files', 'spool_max_bytes', 'file_max_bytes',
             'events_max_bytes', 'event_cooldown_seconds', 'dns_budget_per_cycle', 'clock_max_error_ms')
+
+
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def check_thresholds(th):
+    """Refuse thresholds that would crash a detector or silently blind it. A missing
+    or null limit switches its detector off, which is a legitimate choice."""
+    if not isinstance(th, dict):
+        raise ValueError('thresholds must be an object')
+    unknown = set(th) - set(DEFAULTS['thresholds']) - {'D5_max_events'}
+    if unknown:
+        raise ValueError(f'unknown thresholds: {sorted(unknown)}')
+    for name, value in th.items():
+        if name == 'service_ports':
+            if not isinstance(value, list) or not all(
+                    isinstance(p, int) and not isinstance(p, bool) and 0 < p < 65536 for p in value):
+                raise ValueError(f'{name} must be a list of ports')
+        elif name == 'D5_exclude_nets':
+            try:
+                parse_nets(value)
+            except ValueError as e:
+                raise ValueError(f'{name}: {e}') from None
+        elif value is None and name in ('D1_new_conn_rate', 'D4_failed_conn_ratio', 'D5_beacon_cv',
+                                        'D6_out_bps', 'D6_out_pps'):
+            continue
+        elif not _number(value) or value < 0 or (value == 0 and name not in ('D4_min_syn', 'D5_min_interval_s')):
+            raise ValueError(f'{name} must be a positive number')
+    if (th.get('D4_failed_conn_ratio') or 0) > 1:
+        raise ValueError('D4_failed_conn_ratio is a fraction, at most 1')
+    if 'D3_service_fanout' in th and not th.get('service_ports'):
+        raise ValueError('D3_service_fanout needs service_ports')
+    d = DEFAULTS['thresholds']
+    if (th.get('D5_min_interval_s', d['D5_min_interval_s'])
+            > th.get('D5_max_interval_s', d['D5_max_interval_s'])):
+        raise ValueError('D5_min_interval_s exceeds D5_max_interval_s')
+    if d5_history_s(th) > D5_HISTORY_MAX_S:
+        raise ValueError(f'D5_min_conn x D5_max_interval_s needs more than {D5_HISTORY_MAX_S} s of history')
 
 
 def load_config(path):
@@ -746,7 +834,18 @@ def load_config(path):
         raise ValueError('dns_catalog_file must be empty or absolute')
     if out['file_max_bytes'] > out['spool_max_bytes']:
         raise ValueError('file_max_bytes exceeds spool_max_bytes')
+    check_thresholds(out['thresholds'])
     return out
+
+
+def detach_config(path):
+    """What `unload` and `status` need: the pin directory. A wrong value or unknown
+    key elsewhere must not leave programs attached, or an old object loaded."""
+    cfg = json.loads(Path(path).read_text(encoding='utf-8')) if path else {}
+    pin_dir = str(cfg.get('pin_dir', DEFAULTS['pin_dir']))
+    if not pin_dir.startswith('/sys/fs/bpf/'):
+        raise ValueError('pin_dir must be under /sys/fs/bpf')
+    return dict(DEFAULTS, pin_dir=pin_dir)
 
 
 def metrics_text(m):
@@ -866,14 +965,8 @@ class Probe:
             self.close()
             raise
         self.offset = tai_offset_ns()
-        th = cfg['thresholds']
-        # Sets only need to prove "threshold reached"; a margin keeps the exact value visible.
-        cap = 2 * max(int(th.get('D2_distinct_dst', 500)), int(th.get('D3_service_fanout', 100)), 1)
-        self.window = Window(cap=cap, service_ports=th.get('service_ports', ()))
-        self.fails = FailWindow()
-        # History per pair must hold at least the required number of connections.
-        self.beacons = BeaconWindow(max_ts=max(64, int(th.get('D5_min_conn', 0))),
-                                    exclude_nets=th.get('D5_exclude_nets', ()))
+        if maps:
+            self._init_detectors(cfg['thresholds'])
         self.attached_now = set()
         self.repaired = set()
         self.cooldown = Cooldown(cfg['event_cooldown_seconds'])
@@ -882,13 +975,22 @@ class Probe:
         self.stale_detached = 0
         self.events_total = {}
         self.taps = {}
-        self.taps_at = 0.0
+        self.taps_at = float('-inf')
         self.dns_total = 0
         self.dns_matches = 0
         self.dns_cooldown = Cooldown(cfg['event_cooldown_seconds'])
         self.catalog = None
         self.catalog_key = None
         self.prev_lost = None
+
+    def _init_detectors(self, th):
+        # Sets only need to prove "threshold reached"; a margin keeps the exact value visible.
+        cap = 2 * max(int(th.get('D2_distinct_dst', 500)), int(th.get('D3_service_fanout', 100)), 1)
+        self.window = Window(cap=cap, service_ports=th.get('service_ports', ()))
+        self.fails = FailWindow()
+        # History per pair must hold at least the required number of connections.
+        self.beacons = BeaconWindow(seconds=d5_history_s(th), max_ts=max(64, int(th.get('D5_min_conn', 0))),
+                                    exclude_nets=th.get('D5_exclude_nets', ()))
 
     def _open(self, path):
         fd = obj_get(path)
@@ -988,6 +1090,7 @@ class Probe:
         return detached, failures
 
     def refresh_taps(self, now):
+        """`now` is monotonic: a clock stepped back must not freeze the tap -> VM map."""
         if now - self.taps_at > 30:
             self.taps = tap_map(self.cfg['state_dir'])
             self.taps_at = now
@@ -1093,7 +1196,7 @@ class Probe:
             iface = names.get(q['ifindex'], '')
             meta = self.taps.get(iface, {})
             vm = meta.get('vm_uuid')
-            if meta.get('system_vm') or not self.dns_cooldown.allow((vm, iface, name), now):
+            if meta.get('system_vm') or not self.dns_cooldown.allow((vm, iface, name), time.monotonic()):
                 continue
             self.dns_matches += 1
             events.append({'detector': 'D7_dns_ioc', 'vm_uuid': vm, 'domain': name,
@@ -1116,7 +1219,7 @@ class Probe:
 
     def cycle(self):
         now = time.time()
-        self.refresh_taps(now)
+        self.refresh_taps(time.monotonic())
         attached, missing, errors = self.reconcile()
         # Repaired attachments invalidate D4 state even if the map read below fails.
         self.fails.invalidate(self.repaired)
@@ -1142,20 +1245,21 @@ class Probe:
         for e in events:
             e.update(ts=int(now), mode='observe', sensor=self.cfg['sensor_id'])
             self.events_total[e['detector']] = self.events_total.get(e['detector'], 0) + 1
+        read_at = time.monotonic()
         try:
             taps = self.guest_counters()
         except OSError:
-            taps = None  # unreadable counters: D4 not judged this cycle, baselines kept
+            taps = None  # unreadable counters: D4 and D6 not judged this cycle, baselines kept
         found = self.window.evaluate(now, self.cfg['thresholds'])
         found += self.beacons.evaluate(now, self.cfg['thresholds'])
         if taps is not None:
-            self.fails.update(now, taps)
-            found += self.fails.evaluate(now, self.cfg['thresholds'])
+            self.fails.update(read_at, taps)
+            found += self.fails.evaluate(read_at, self.cfg['thresholds'])
         for e in found:
             # D5 has its own once-a-day suppression per destination (and an event cap
             # per evaluation); the shared per-(vm, detector) cooldown would hide the
             # other destinations of the same VM.
-            if e['detector'] == 'D5_beaconing' or self.cooldown.allow((e['vm_uuid'], e['detector']), now):
+            if e['detector'] == 'D5_beaconing' or self.cooldown.allow((e['vm_uuid'], e['detector']), read_at):
                 e.update(ts=int(now), mode='observe', sensor=self.cfg['sensor_id'])
                 events.append(e)
                 self.events_total[e['detector']] = self.events_total.get(e['detector'], 0) + 1
@@ -1242,7 +1346,8 @@ def main(argv=None):
     ap.add_argument('command', choices=('load', 'run', 'once', 'status', 'unload'))
     ap.add_argument('--config', default='/etc/cs-public0/flow.json')
     a = ap.parse_args(argv)
-    cfg = load_config(a.config if Path(a.config).exists() else None)
+    read = detach_config if a.command in ('unload', 'status') else load_config
+    cfg = read(a.config if Path(a.config).exists() else None)
     if a.command == 'load':
         print(load_object(cfg))
     elif a.command == 'unload':
