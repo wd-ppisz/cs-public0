@@ -464,17 +464,26 @@ class FailWindow:
     does a gap longer than `max_gap` (the delta could not be placed in time).
     Inbound connections to the VM do not count: their SYN-ACK leaves the VM.
     SYNs from the last `grace` seconds are not judged yet (their replies may still
-    be on the way); replies are counted over the whole window."""
+    be on the way); replies are counted over the whole window.
+
+    D6 reuses the same per-tap deltas of `packets_out`/`bytes_out` (everything the
+    VM sends, private destinations included): the average packet and bit rate over
+    the last `seconds`, each delta spread evenly over the seconds of its sampling
+    interval. A window shortened by lost continuity only lowers the rate,
+    so it can miss, never invent, an event."""
 
     def __init__(self, seconds=60, grace=5, max_gap=30):
         self.seconds = seconds
         self.grace = grace
         self.max_gap = max_gap
-        self.prev = {}   # ifindex -> (sample time, (vm, syn_out, synack_in, rst_in))
-        self.rows = {}   # vm -> {second: [syn_out, synack_in, rst_in]}
+        # ifindex -> (sample time, (vm, syn_out, synack_in, rst_in, packets_out, bytes_out))
+        self.prev = {}
+        # vm -> {second: [syn_out, synack_in, rst_in, packets_out, bytes_out]}
+        self.rows = {}
 
     def update(self, now_s, taps):
-        """taps: {ifindex: (vm_uuid, syn_out, synack_in, rst_in)} of current guest taps."""
+        """taps: {ifindex: (vm_uuid, syn_out, synack_in, rst_in, packets_out, bytes_out)}
+        of current guest taps."""
         sec = int(now_s)
         for idx, cur in taps.items():
             seen = self.prev.get(idx)
@@ -490,10 +499,22 @@ class FailWindow:
                 self.rows.pop(cur[0], None)
                 continue
             delta = [c - o for c, o in zip(cur[1:], old[1:])]
-            if any(delta):
-                bucket = self.rows.setdefault(cur[0], {}).setdefault(sec, [0, 0, 0])
-                for i, d in enumerate(delta):
-                    bucket[i] += d
+            if not any(delta):
+                continue
+            rows = self.rows.setdefault(cur[0], {})
+            bucket = rows.setdefault(sec, [0] * len(delta))
+            for i, d in enumerate(delta[:3]):
+                bucket[i] += d
+            # D6 volume is a rate: spread it over the seconds it was sent in, so a
+            # long sampling interval never pushes older traffic into the window.
+            span = now_s - at
+            for s in range(int(at), sec + 1):
+                part = (min(s + 1, now_s) - max(s, at)) / span if span > 0 else 1.0
+                if part <= 0:
+                    continue
+                b = rows.setdefault(s, [0] * len(delta))
+                for i, d in enumerate(delta[3:], start=3):
+                    b[i] += d * part
         for idx in [i for i in self.prev if i not in taps]:
             # Tap gone (migration, shutdown): its replies may now arrive elsewhere,
             # so the VM's window here is incomplete and is dropped with the baseline.
@@ -509,8 +530,11 @@ class FailWindow:
     def evaluate(self, now_s, thresholds):
         limit = thresholds.get('D4_failed_conn_ratio')
         min_syn = max(int(thresholds.get('D4_min_syn', DEFAULTS['thresholds']['D4_min_syn'])), 1)
+        bps_limit = thresholds.get('D6_out_bps')
+        pps_limit = thresholds.get('D6_out_pps')
         judged = int(now_s - self.grace)          # SYNs at or after this second wait
         cutoff = judged - self.seconds
+        start = now_s - self.seconds              # D6: the window (start, now]
         events = []
         for vm, secs in list(self.rows.items()):
             for s in [s for s in secs if s < cutoff]:
@@ -518,6 +542,20 @@ class FailWindow:
             if not secs:
                 del self.rows[vm]
                 continue
+            if bps_limit is not None or pps_limit is not None:
+                # Bucket s holds [s, s+1); the one straddling `start` counts in part.
+                weight = {s: min(1.0, s + 1 - start) for s in secs if s + 1 > start}
+                packets = sum(secs[s][3] * w for s, w in weight.items())
+                bits = 8 * sum(secs[s][4] * w for s, w in weight.items())
+                pps, bps = packets / self.seconds, bits / self.seconds
+                over = [(m, v, lim) for m, v, lim in (('bps', bps, bps_limit), ('pps', pps, pps_limit))
+                        if lim is not None and v >= lim]
+                if over:
+                    measure, value, lim = over[0]
+                    events.append({'detector': 'D6_out_volume', 'vm_uuid': vm, 'measure': measure,
+                                   'value': round(value, 3), 'threshold': lim,
+                                   'window_s': self.seconds, 'out_bps': round(bps),
+                                   'out_pps': round(pps, 1)})
             if limit is None:
                 continue
             syn = sum(b[0] for s, b in secs.items() if s < judged)
@@ -531,6 +569,122 @@ class FailWindow:
                                'value': round(ratio, 3), 'threshold': limit,
                                'window_s': self.seconds, 'syn_out': syn,
                                'synack_in': synack, 'rst_in': rst})
+        return events
+
+
+def _ip_int(value):
+    return struct.unpack('!I', socket.inet_aton(value))[0]
+
+
+def parse_nets(nets):
+    """IPv4 CIDR strings -> [(network int, mask int)]; ValueError on a bad entry."""
+    out = []
+    for net in nets:
+        addr, _, bits = str(net).partition('/')
+        n = int(bits) if bits else 32
+        if not 0 <= n <= 32:
+            raise ValueError(f'bad network: {net}')
+        try:
+            base = _ip_int(addr)
+        except OSError:
+            raise ValueError(f'bad network: {net}') from None
+        mask = (0xFFFFFFFF << (32 - n)) & 0xFFFFFFFF
+        out.append((base & mask, mask))
+    return out
+
+
+# Never beaconing targets: private, shared (CGNAT), loopback, link-local.
+D5_ALWAYS_EXCLUDED = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10',
+                      '127.0.0.0/8', '169.254.0.0/16')
+
+
+class BeaconWindow:
+    """D5: regular connections of a VM to the same public destination (C2 beaconing).
+
+    Per (vm, dst, dport) the start times of distinct TCP connections (a SYN with
+    the ISN of the previous one is a retransmission, not a connection) over the
+    last `seconds`, at most `max_ts` each. A pair is reported when it has at
+    least `D5_min_conn` connections, a mean interval within
+    [`D5_min_interval_s`, `D5_max_interval_s`] and a coefficient of variation of
+    the intervals <= `D5_beacon_cv`; then not again for `report_s` (one event a
+    day for a steady legitimate poller). Private ranges and `D5_exclude_nets`
+    (e.g. the operator's own public pool) are ignored. The number of tracked
+    pairs is capped (least recently seen evicted), so a scan costs constant
+    memory; evaluation runs at most every `eval_s` seconds."""
+
+    def __init__(self, seconds=3600, cap=16384, max_ts=64, report_s=86400, eval_s=60,
+                 exclude_nets=()):
+        self.seconds = seconds
+        self.cap = cap
+        self.max_ts = max_ts
+        self.report_s = report_s
+        self.eval_s = eval_s
+        self.exclude = parse_nets(D5_ALWAYS_EXCLUDED + tuple(exclude_nets))
+        self.pairs = {}     # (vm, dst, dport) -> {isn: first seen ts}, insertion ordered
+        self.reported = {}  # (vm, dst, dport) -> time of the last event, oldest first
+        self.next_eval = 0.0
+
+    def excluded(self, dst):
+        try:
+            ip = _ip_int(dst)
+        except OSError:
+            return True
+        return any(ip & mask == net for net, mask in self.exclude)
+
+    def add(self, vm, ts_s, dst, dport, isn):
+        if self.excluded(dst):
+            return
+        key = (vm, dst, dport)
+        st = self.pairs.pop(key, None)       # re-insert: dict order = last seen
+        if st is None:
+            if len(self.pairs) >= self.cap:
+                del self.pairs[next(iter(self.pairs))]
+            st = {}
+        self.pairs[key] = st
+        if isn in st:
+            return                           # retransmission of a known connection
+        st[isn] = ts_s
+        if len(st) > self.max_ts:
+            del st[next(iter(st))]
+
+    def evaluate(self, now_s, thresholds):
+        limit = thresholds.get('D5_beacon_cv')
+        if now_s < self.next_eval:
+            return []
+        self.next_eval = now_s + self.eval_s
+        cutoff = now_s - self.seconds
+        for key in [k for k, at in self.reported.items() if at <= now_s - self.report_s]:
+            del self.reported[key]
+        max_events = max(int(thresholds.get('D5_max_events', 100)), 1)
+        d = DEFAULTS['thresholds']
+        min_conn = min(max(int(thresholds.get('D5_min_conn', d['D5_min_conn'])), 3), self.max_ts)
+        lo = float(thresholds.get('D5_min_interval_s', d['D5_min_interval_s']))
+        hi = float(thresholds.get('D5_max_interval_s', d['D5_max_interval_s']))
+        events = []
+        for key, st in list(self.pairs.items()):
+            for isn in [i for i, t in st.items() if t < cutoff]:
+                del st[isn]
+            if not st:
+                del self.pairs[key]
+                continue
+            if limit is None or len(st) < min_conn or key in self.reported or len(events) >= max_events:
+                continue
+            ts = sorted(st.values())             # CPUs may deliver records slightly out of order
+            gaps = [b - a for a, b in zip(ts, ts[1:])]
+            mean = sum(gaps) / len(gaps)
+            if not lo <= mean <= hi:
+                continue
+            cv = (sum((g - mean) ** 2 for g in gaps) / len(gaps)) ** 0.5 / mean
+            if cv <= limit:
+                if len(self.reported) >= self.cap:
+                    # Evict the oldest report of a pair no longer tracked; one always
+                    # exists, since all reported pairs plus this one exceed `cap`.
+                    del self.reported[next(k for k in self.reported if k not in self.pairs)]
+                self.reported[key] = now_s
+                events.append({'detector': 'D5_beaconing', 'vm_uuid': key[0], 'dst_ip': key[1],
+                               'dst_port': key[2], 'value': round(cv, 4), 'threshold': limit,
+                               'interval_s': round(mean, 1), 'connections': len(ts),
+                               'window_s': self.seconds})
         return events
 
 
@@ -556,7 +710,14 @@ DEFAULTS = {
     'thresholds': {'D1_new_conn_rate': 50, 'D2_distinct_dst': 500, 'D3_service_fanout': 100,
                    'service_ports': [22, 23, 25, 445, 3389, 5900],
                    # D4: >= 90% of at least 300 own SYNs in 60 s without a SYN-ACK.
-                   'D4_failed_conn_ratio': 0.9, 'D4_min_syn': 300},
+                   'D4_failed_conn_ratio': 0.9, 'D4_min_syn': 300,
+                   # D6: average over 60 s of everything the VM sends (private
+                   # destinations included): 2 Gbit/s or 100k packets/s.
+                   'D6_out_bps': 2_000_000_000, 'D6_out_pps': 100_000,
+                   # D5: >= 12 connections to one public dst:port in 1 h, mean interval
+                   # 10-600 s, coefficient of variation of the intervals <= 0.1.
+                   'D5_beacon_cv': 0.1, 'D5_min_conn': 12, 'D5_min_interval_s': 10,
+                   'D5_max_interval_s': 600, 'D5_exclude_nets': []},
 }
 POSITIVE = ('record_budget_per_cycle', 'spool_max_files', 'spool_max_bytes', 'file_max_bytes',
             'events_max_bytes', 'event_cooldown_seconds', 'dns_budget_per_cycle', 'clock_max_error_ms')
@@ -710,6 +871,9 @@ class Probe:
         cap = 2 * max(int(th.get('D2_distinct_dst', 500)), int(th.get('D3_service_fanout', 100)), 1)
         self.window = Window(cap=cap, service_ports=th.get('service_ports', ()))
         self.fails = FailWindow()
+        # History per pair must hold at least the required number of connections.
+        self.beacons = BeaconWindow(max_ts=max(64, int(th.get('D5_min_conn', 0))),
+                                    exclude_nets=th.get('D5_exclude_nets', ()))
         self.attached_now = set()
         self.repaired = set()
         self.cooldown = Cooldown(cfg['event_cooldown_seconds'])
@@ -846,6 +1010,8 @@ class Probe:
             rec.update(iface=iface, vm_uuid=meta.get('vm_uuid'), sensor=self.cfg['sensor_id'])
             if rec['side'] == 'guest' and rec['vm_uuid']:
                 self.window.add(rec['vm_uuid'], rec['ts_ns'] / 1e9, rec['dst_ip'], rec['dst_port'])
+                self.beacons.add(rec['vm_uuid'], rec['ts_ns'] / 1e9, rec['dst_ip'], rec['dst_port'],
+                                 rec['isn'])
             line = json.dumps(rec, separators=(',', ':')) + '\n'
             if out is None or size + len(line) > self.cfg['file_max_bytes']:
                 self.spool_dropped += 1
@@ -859,7 +1025,8 @@ class Probe:
         return n
 
     def guest_counters(self):
-        """{ifindex: (vm_uuid, syn_out, synack_in, rst_in)} for guest taps with a known VM."""
+        """{ifindex: (vm_uuid, syn_out, synack_in, rst_in, packets_out, bytes_out)} for
+        guest taps with a known VM."""
         names = {idx: name for name, idx in interfaces().items()}
         out = {}
         for key, raw in map_items(self.map_fd['flow_counters'], 4, COUNTERS.size):
@@ -880,7 +1047,8 @@ class Probe:
                     or not {(idx, 'flow_guest_out', TCX_INGRESS), (idx, 'flow_guest_in', TCX_EGRESS)} <= self.attached_now):
                 continue
             c = decode_counters(raw)
-            out[idx] = (meta['vm_uuid'], c['syn_out'], c['synack_in'], c['rst_in'])
+            out[idx] = (meta['vm_uuid'], c['syn_out'], c['synack_in'], c['rst_in'],
+                        c['packets_out'], c['bytes_out'])
         return out
 
     def stats(self):
@@ -979,11 +1147,15 @@ class Probe:
         except OSError:
             taps = None  # unreadable counters: D4 not judged this cycle, baselines kept
         found = self.window.evaluate(now, self.cfg['thresholds'])
+        found += self.beacons.evaluate(now, self.cfg['thresholds'])
         if taps is not None:
             self.fails.update(now, taps)
             found += self.fails.evaluate(now, self.cfg['thresholds'])
         for e in found:
-            if self.cooldown.allow((e['vm_uuid'], e['detector']), now):
+            # D5 has its own once-a-day suppression per destination (and an event cap
+            # per evaluation); the shared per-(vm, detector) cooldown would hide the
+            # other destinations of the same VM.
+            if e['detector'] == 'D5_beaconing' or self.cooldown.allow((e['vm_uuid'], e['detector']), now):
                 e.update(ts=int(now), mode='observe', sensor=self.cfg['sensor_id'])
                 events.append(e)
                 self.events_total[e['detector']] = self.events_total.get(e['detector'], 0) + 1

@@ -53,9 +53,14 @@ dołączenie samo.
 | D2 | liczba różnych adresów docelowych | rekordy w oknie 60 s |
 | D3 | fan-out na porty usług (22, 23, 25, 445, 3389, 5900) | rekordy w oknie 60 s |
 | D4 | odsetek własnych prób TCP VM bez SYN-ACK | liczniki jądra per tap (`syn_out` — SYN bez ACK wysłany przez VM, `synack_in`/`rst_in` — odpowiedzi do VM), przyrost na cykl w oknie 60 s; zdarzenie, gdy co najmniej `D4_min_syn` SYN i odsetek bez SYN-ACK ≥ `D4_failed_conn_ratio` (domyślnie 300 i 0,9). Połączenia przychodzące się nie liczą (ich SYN-ACK wychodzi z VM); zmiana VM na tym samym ifindex albo cofnięcie licznika ustawia nową bazę |
+| D5 | beaconing — regularne połączenia VM do tego samego publicznego celu | rekordy SYN per (VM, cel, port) z ostatniej godziny; retransmisje (ten sam ISN) to jedno połączenie. Zdarzenie `D5_beaconing` (z `dst_ip`, `dst_port`, `interval_s`, `connections`), gdy co najmniej `D5_min_conn` połączeń, średni odstęp w [`D5_min_interval_s`, `D5_max_interval_s`] i współczynnik zmienności odstępów ≤ `D5_beacon_cv` (domyślnie 12, 10–600 s, 0,1). Okno ma stałą długość 1 h, więc wykrywalny średni odstęp kończy się na ok. 3600/(`D5_min_conn` − 1) s: przy domyślnych 12 połączeniach to ok. 327 s, a odstępy do 600 s wymagają `D5_min_conn` ≤ 6. Para jest raportowana najwyżej raz na dobę, dopóki sonda ją pamięta (restart albo wypadnięcie z limitu pozwala zgłosić ją wcześniej). Adresy prywatne, CGNAT, loopback i link-local są pomijane zawsze, `D5_exclude_nets` pozwala dodać własne pule operatora. Liczba śledzonych par jest ograniczona (najdawniej widziane wypadają), ocena co 60 s. Legalne odpytywanie (monitoring, synchronizacja poczty, API) też jest regularne: zdarzenie to sygnał do przeglądu, nie werdykt |
+| D6 | wolumen wychodzący VM | te same liczniki jądra per tap (`packets_out`, `bytes_out` — ramki IPv4 wysłane przez VM, także do adresów prywatnych; bez IPv6 i bez dalszych fragmentów IP, więc zalew dużymi, fragmentowanymi datagramami UDP jest mocno zaniżony), średnia z 60 s; zdarzenie `D6_out_volume`, gdy ≥ `D6_out_bps` bit/s albo ≥ `D6_out_pps` pakietów/s (domyślnie 2 Gbit/s i 100 tys.; punkt startu do kalibracji). Pole `measure` mówi, który próg przekroczono; `out_bps`/`out_pps` niosą oba pomiary. Utrata ciągłości (jak w D4) skraca okno, więc może tylko zaniżyć wynik. Stosunek wyjście/wejście (ADR-066) jeszcze nie jest liczony: jądro nie zlicza bajtów przychodzących do VM |
 | D7 | DNS IOC per VM | pytania DNS gościa (UDP 53, pierwsze 128 B) porównane z kwalifikowanym katalogiem ThreatFox modułu DNS IOC (`dns_catalog_file`, ta sama klasa `DomainCatalog`); zapisywane wyłącznie trafienia, pozostałe nazwy odrzucane w pamięci; katalog nieaktualny = D7 wstrzymany (`dns_catalog_fresh=0`) |
 
 Progi domyślne są wyłącznie punktem startu; zdarzenie nie jest werdyktem.
+Klucz `thresholds` w konfiguracji hosta zastępuje cały słownik domyślny, a brak progu
+detektora wyłącza ten detektor. Zmieniając jeden próg (albo dodając `D5_exclude_nets`),
+podaj komplet pozostałych.
 
 ## Zegar i korelacja
 
@@ -88,10 +93,11 @@ przez HTTPS. Przesunięcie rośnie dopiero po potwierdzeniu wstawienia.
 - **Straty:** plik usunięty przez retencję sondy przed wysłaniem całości zwiększa
   `cs_public0_flow_ship_unshipped_files_total`; metryki `cs_public0_flow_ship_*`
   w osobnym pliku textfile.
-- **Zdarzenia detektorów:** `events.jsonl` (D1–D3, D7; tryb observe) trafia do
+- **Zdarzenia detektorów:** `events.jsonl` (D1–D7; tryb observe) trafia do
   tabeli `public0_events` z `source = 'flow'`, `category` = nazwa detektora, SID
   z kontraktu zdarzeń (D1–D7 = 100321–100327) i `vm_uuid` znanym sondzie z tapu
-  (`attribution = 'vm'`, bez VM: `unresolved`). `event_id` to SHA-256 kanonicznej
+  (`attribution = 'vm'`, bez VM: `unresolved`). Zdarzenie D5 niesie też cel połączenia
+  (`dst_ip`, `dst_port`). `event_id` to SHA-256 kanonicznej
   postaci zdarzenia, `record_sha256` — skrót dokładnej linii ze spoolu (referencja
   dowodu). Przesunięcie jest związane z i-węzłem pliku: po rotacji
   (`events.jsonl` → `events.jsonl.1`) najpierw wysyłana jest reszta starego pliku;
