@@ -156,6 +156,8 @@ class FailRatio(unittest.TestCase):
             vals = [0] * (len(fp.COUNTER_FIELDS) + len(fp.SVC_NAMES))
             vals[fp.COUNTER_FIELDS.index('syn_out')] = syn
             vals[fp.COUNTER_FIELDS.index('synack_in')] = ack
+            vals[fp.COUNTER_FIELDS.index('packets_out')] = 11 * syn
+            vals[fp.COUNTER_FIELDS.index('bytes_out')] = 1500 * syn
             return fp.COUNTERS.pack(*vals)
         items = [(struct.pack('<I', 7), raw(5, 4)), (struct.pack('<I', 8), raw(9, 0)),
                  (struct.pack('<I', 9), raw(1, 1))]
@@ -168,7 +170,7 @@ class FailRatio(unittest.TestCase):
             got = p.guest_counters()
         finally:
             fp.interfaces, fp.map_items, fp.map_delete = orig
-        self.assertEqual(got, {7: (self.VM, 5, 4, 0)})
+        self.assertEqual(got, {7: (self.VM, 5, 4, 0, 55, 7500)})
         self.assertEqual(deleted, [9])
         p.repaired = {7}                                  # egress on 7 re-attached this cycle
         fp.interfaces, fp.map_items, fp.map_delete = (lambda: {'vnet1': 7, 'vnet2': 8}),            (lambda fd, ks, vs: items), (lambda fd, key: None)
@@ -197,6 +199,183 @@ class FailRatio(unittest.TestCase):
         self.assertEqual(fp.DEFAULTS['thresholds']['D4_failed_conn_ratio'], 0.9)
         import flow_ship
         self.assertEqual(flow_ship.DETECTOR_SID['D4_failed_conn_ratio'], 100324)
+
+
+class OutVolume(unittest.TestCase):
+    VM, OTHER = 'vm-a', 'vm-b'
+    TH = {'D6_out_bps': 2_000_000_000, 'D6_out_pps': 100_000}
+
+    @staticmethod
+    def tap(vm, packets, nbytes):
+        return (vm, 0, 0, 0, packets, nbytes)
+
+    def test_flood_fires_on_bits_and_on_packets_normal_does_not(self):
+        w = fp.FailWindow()
+        w.update(0, {7: self.tap(self.VM, 0, 0), 8: self.tap(self.OTHER, 0, 0),
+                     9: self.tap('vm-c', 0, 0)})
+        # 60 s: vm-a 18 GB (2.4 Gbit/s), vm-b 7.2 M small packets (120k pps),
+        # vm-c 900 Mbit/s and 30k pps (below both thresholds).
+        w.update(25, {7: self.tap(self.VM, 1_000_000, 9_000_000_000),
+                      8: self.tap(self.OTHER, 3_600_000, 230_400_000),
+                      9: self.tap('vm-c', 900_000, 3_375_000_000)})
+        w.update(50, {7: self.tap(self.VM, 2_000_000, 18_000_000_000),
+                      8: self.tap(self.OTHER, 7_200_000, 460_800_000),
+                      9: self.tap('vm-c', 1_800_000, 6_750_000_000)})
+        ev = {e['vm_uuid']: e for e in w.evaluate(55, self.TH)}
+        self.assertEqual(set(ev), {self.VM, self.OTHER})
+        a, b = ev[self.VM], ev[self.OTHER]
+        self.assertEqual((a['detector'], a['measure'], a['threshold']), ('D6_out_volume', 'bps', 2_000_000_000))
+        self.assertAlmostEqual(a['value'], 2.4e9)
+        self.assertEqual((b['measure'], b['value'], b['out_pps']), ('pps', 120_000, 120_000))
+
+    def test_disabled_thresholds_and_gap_are_silent(self):
+        w = fp.FailWindow(max_gap=30)
+        w.update(0, {7: self.tap(self.VM, 0, 0)})
+        w.update(10, {7: self.tap(self.VM, 10_000_000, 20_000_000_000)})
+        self.assertEqual(w.evaluate(10, {}), [])          # host config without D6 keys
+        w.update(50, {7: self.tap(self.VM, 20_000_000, 40_000_000_000)})  # 40 s gap
+        self.assertEqual(w.evaluate(50, self.TH), [])     # not placed in time: dropped
+        self.assertNotIn(self.VM, w.rows)
+
+    def test_rate_uses_only_last_window(self):
+        w = fp.FailWindow(seconds=60, grace=5)
+        w.update(0, {7: self.tap(self.VM, 0, 0)})
+        w.update(1, {7: self.tap(self.VM, 0, 16_000_000_000)})   # 128 Gbit at second 1
+        self.assertEqual(len(w.evaluate(2, self.TH)), 1)
+        self.assertEqual(w.evaluate(61, self.TH), [])     # second 1 left the 60 s window
+
+    def test_long_sampling_interval_does_not_inflate_rate(self):
+        w = fp.FailWindow(max_gap=30)
+        for t in (0, 30, 60, 89):                        # steady 90k pps, uneven samples
+            w.update(t, {7: self.tap(self.VM, 90_000 * t, 0)})
+        self.assertEqual(w.evaluate(89, self.TH), [])
+        w.update(90, {7: self.tap(self.VM, 90_000 * 89 + 1_000_000, 0)})  # burst
+        self.assertEqual([e['measure'] for e in w.evaluate(90, self.TH)], ['pps'])
+
+    def test_steady_rate_just_over_threshold_counts_the_whole_window(self):
+        w = fp.FailWindow(max_gap=30)
+        for t in (0, 30, 60):
+            w.update(t, {7: self.tap(self.VM, 101_000 * t, 0)})
+        ev = w.evaluate(60, {'D6_out_pps': 100_000})
+        self.assertEqual(len(ev), 1)
+        self.assertAlmostEqual(ev[0]['value'], 101_000)
+        w.update(60.5, {7: self.tap(self.VM, 101_000 * 60.5, 0)})
+        self.assertAlmostEqual(w.evaluate(60.5, {'D6_out_pps': 100_000})[0]['value'], 101_000)
+
+    def test_d4_and_d6_together_and_defaults(self):
+        w = fp.FailWindow(grace=5)
+        w.update(0, {7: (self.VM, 0, 0, 0, 0, 0)})
+        w.update(1, {7: (self.VM, 400, 0, 0, 8_000_000, 512_000_000)})
+        got = sorted(e['detector'] for e in w.evaluate(7, fp.DEFAULTS['thresholds']))
+        self.assertEqual(got, ['D4_failed_conn_ratio', 'D6_out_volume'])
+        import flow_ship
+        self.assertEqual(flow_ship.DETECTOR_SID['D6_out_volume'], 100326)
+
+
+class Beaconing(unittest.TestCase):
+    VM = 'vm-a'
+    TH = {'D5_beacon_cv': 0.1, 'D5_min_conn': 12, 'D5_min_interval_s': 10, 'D5_max_interval_s': 600}
+
+    def feed(self, w, times, dst='203.0.113.7', port=443, vm=None):
+        for i, t in enumerate(times):
+            w.add(vm or self.VM, t, dst, port, 1000 + i)
+
+    def test_regular_connections_fire_once_per_day(self):
+        w = fp.BeaconWindow()
+        self.feed(w, [60.0 * i + (0.5 if i % 2 else 0) for i in range(15)])
+        ev = w.evaluate(900, self.TH)
+        self.assertEqual(len(ev), 1)
+        e = ev[0]
+        self.assertEqual((e['detector'], e['dst_ip'], e['dst_port'], e['connections']),
+                         ('D5_beaconing', '203.0.113.7', 443, 15))
+        self.assertAlmostEqual(e['interval_s'], 60.0, places=0)
+        self.feed(w, [900.0 + 60 * i for i in range(1, 5)])
+        self.assertEqual(w.evaluate(1200, self.TH), [])          # already reported today
+        self.assertEqual(len(w.evaluate(900 + 86400, self.TH) + w.evaluate(900 + 86400, self.TH)), 0)
+
+    def test_irregular_few_fast_and_disabled_are_silent(self):
+        import random
+        rnd = random.Random(7)
+        w = fp.BeaconWindow(eval_s=0)
+        t, times = 0.0, []
+        for _ in range(30):
+            t += rnd.uniform(5, 300)
+            times.append(t)
+        self.feed(w, times)
+        self.feed(w, [60.0 * i for i in range(8)], dst='203.0.113.8')        # too few
+        self.feed(w, [2.0 * i for i in range(40)], dst='203.0.113.9')         # faster than 10 s
+        self.assertEqual(w.evaluate(t, self.TH), [])
+        self.feed(w, [t + 60.0 * i for i in range(1, 20)], dst='203.0.113.10')
+        self.assertEqual(w.evaluate(t + 1200, {}), [])                       # host config without D5
+
+    def test_retransmissions_private_and_excluded_nets_ignored(self):
+        w = fp.BeaconWindow(exclude_nets=['198.51.100.0/24'])
+        for i in range(15):
+            w.add(self.VM, 60.0 * i, '203.0.113.7', 443, 5)                  # one ISN: retransmissions
+            w.add(self.VM, 60.0 * i, '10.1.2.3', 443, i)
+            w.add(self.VM, 60.0 * i, '198.51.100.200', 6443, i)
+        self.assertEqual(w.evaluate(900, self.TH), [])
+        self.assertEqual(list(w.pairs), [(self.VM, '203.0.113.7', 443)])
+        with self.assertRaises(ValueError):
+            fp.BeaconWindow(exclude_nets=['198.51.100.0/33'])
+
+    def test_old_connections_leave_window_and_pairs_are_capped(self):
+        w = fp.BeaconWindow(seconds=3600, eval_s=0)
+        self.feed(w, [60.0 * i for i in range(15)])
+        self.assertEqual(w.evaluate(10_000, self.TH), [])
+        self.assertEqual(w.pairs, {})
+        small = fp.BeaconWindow(cap=2)
+        for i in range(5):
+            small.add(self.VM, 1.0, '203.0.113.%d' % i, 443, i)
+        self.assertEqual(len(small.pairs), 2)
+
+    def test_interleaved_retransmissions_are_not_connections(self):
+        w = fp.BeaconWindow()
+        for i in range(12):
+            w.add(self.VM, 60.0 * i, '203.0.113.7', 443, i)
+            for back in (1, 3, 7, 15, 31):                  # retransmissions of older SYNs
+                if i * 60 + back < 720 and i:
+                    w.add(self.VM, 60.0 * i + back, '203.0.113.7', 443, i - 1)
+        ev = w.evaluate(720, self.TH)
+        self.assertEqual([e['connections'] for e in ev], [12])
+
+    def test_reports_and_events_are_bounded(self):
+        w = fp.BeaconWindow(cap=50, eval_s=0)
+        for p in range(120):
+            self.feed(w, [60.0 * i for i in range(12)], dst='203.0.113.%d' % (p % 250), port=1000 + p)
+        th = dict(self.TH, D5_max_events=10)
+        self.assertEqual(len(w.evaluate(700, th)), 10)
+        self.assertLessEqual(len(w.reported), 50)
+        self.assertLessEqual(len(w.pairs), 50)
+
+    def test_report_eviction_keeps_suppression_of_active_pairs(self):
+        w = fp.BeaconWindow(cap=2, eval_s=0)
+        self.feed(w, [60.0 * i for i in range(12)], dst='203.0.113.1')
+        self.feed(w, [60.0 * i for i in range(12)], dst='203.0.113.2')
+        self.assertEqual(len(w.evaluate(700, self.TH)), 2)
+        self.feed(w, [700.0 + 60 * i for i in range(12)], dst='203.0.113.3')   # evicts pair .2
+        for i in range(12):
+            w.add(self.VM, 700.0 + 60 * i, '203.0.113.1', 443, 5000 + i)       # .1 stays active
+        got = [e['dst_ip'] for e in w.evaluate(1400, self.TH)]
+        got += [e['dst_ip'] for e in w.evaluate(1401, self.TH)]
+        self.assertNotIn('203.0.113.1', got)
+
+    def test_min_conn_above_history_is_capped(self):
+        w = fp.BeaconWindow(max_ts=64)
+        self.feed(w, [10.0 * i for i in range(70)])
+        self.assertEqual(len(w.evaluate(700, dict(self.TH, D5_min_conn=100))), 1)
+
+    def test_ship_row_keeps_destination(self):
+        import json, flow_ship
+        ev = {'detector': 'D5_beaconing', 'vm_uuid': '00000000-0000-0000-0000-000000000001',
+              'dst_ip': '203.0.113.7', 'dst_port': 443, 'ts': 1000}
+        row = flow_ship.event_row(json.dumps(ev).encode())
+        self.assertEqual((row['sid'], row['dst_ip'], row['dst_port']), (100325, '203.0.113.7', 443))
+
+    def test_defaults_and_ship_sid(self):
+        self.assertEqual(fp.DEFAULTS['thresholds']['D5_beacon_cv'], 0.1)
+        import flow_ship
+        self.assertEqual(flow_ship.DETECTOR_SID['D5_beaconing'], 100325)
 
 
 class Libvirt(unittest.TestCase):
