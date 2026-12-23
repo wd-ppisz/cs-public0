@@ -1,13 +1,13 @@
-"""Root-only kernel smoke for the scan detector table (ADR-067, OBSERVE).
+"""Root-only kernel smoke for the scan detector table (ADR-067), observe and enforce.
 
 Runs inside an empty private network namespace (refuses the host namespace):
 a bridge named like the sensor bridge, two veth pairs, raw Ethernet frames sent
-into one port and captured on the other. Checks that the own table never
-changes forwarding, counts only the initial inbound SYN from listed sources to
-protected targets, honours element timeouts and the set size, keeps working
-during an atomic replacement, refuses a foreign table, coexists with the IP
-intelligence DROP table (-250 runs first) and withdraws cleanly. A real Service
-run turns synthetic EVE flows into one decision, one event and kernel elements.
+into one port and captured on the other. Checks that observe never changes
+forwarding, that enforce drops only the initial inbound SYN from a blocked source
+to a protected target, element timeouts, renewal and the set size, replacement
+(version 1 table, size, mode), release of an address, a foreign table, the IP
+intelligence DROP table (-250 runs first) and withdrawal. A real Service run
+turns synthetic EVE flows into decisions, events and kernel elements.
 Exit 77 = prerequisites unavailable (not a pass).
 
 Usage: sudo unshare --net python3 -B tests/integration/scan.py
@@ -33,7 +33,7 @@ import ip_intelligence as ipi  # noqa: E402
 PROTECTED = '203.0.113.0/24'
 TARGET = '203.0.113.10'
 LISTED = '198.51.100.2'
-ONLY_BEHAVIOR = '198.51.100.3'
+RECORDED = '198.51.100.3'
 CLEAN = '198.51.100.1'
 IOC_LISTED = '198.51.100.4'
 FIXTURE = b'public0-scan-isolated-fixture'
@@ -87,7 +87,24 @@ def forwarded(source, destination, port=22, flags=2):
 
 
 def counters(kernel):
-    return kernel.counters()
+    state = kernel.state((ipaddress.ip_network(PROTECTED),), 4096)
+    return state['packets']['scan_block'], state['packets']['scan_record']
+
+
+def version_1_table():
+    """The observe table of the first release: other sets, other owner, no verdicts."""
+    rules = ''.join(f'add rule bridge {sd.TABLE} {sd.CHAIN} meta ibrname "public0" meta obrname "public0" ether type ip '
+                    f'ip daddr @protected ip saddr @{name} tcp flags & (fin | syn | rst | ack) == syn '
+                    f'counter name {counter}\n'
+                    for name, counter in (('scan_behavior', 'observed_behavior'), ('scan_block', 'observed_block')))
+    return (f'table bridge {sd.TABLE} {{ comment "{sd.LEGACY_OWNERS[0]}"; }}\n'
+            f'add set bridge {sd.TABLE} protected {{ type ipv4_addr; flags interval; auto-merge; }}\n'
+            f'add set bridge {sd.TABLE} scan_behavior {{ type ipv4_addr; flags timeout; size 4096; }}\n'
+            f'add set bridge {sd.TABLE} scan_block {{ type ipv4_addr; flags timeout; size 4096; }}\n'
+            f'add counter bridge {sd.TABLE} observed_behavior\nadd counter bridge {sd.TABLE} observed_block\n'
+            f'add chain bridge {sd.TABLE} {sd.CHAIN} {{ type filter hook forward priority -245; policy accept; }}\n'
+            f'{rules}add element bridge {sd.TABLE} protected {{ {PROTECTED} }}\n'
+            f'add element bridge {sd.TABLE} scan_block {{ {LISTED} timeout 900s }}\n').encode()
 
 
 def require(condition, message, **details):
@@ -123,100 +140,150 @@ def main():
     tests.append('BASELINE_FORWARD')
 
     protected = (ipaddress.ip_network(PROTECTED),)
-    kernel = sd.Kernel('public0')
-    require(kernel.ensure(protected, 4096) == 'created', 'create')
-    require(kernel.conforms(kernel.table(), protected, 4096) == [], 'exact readback',
-            rows=kernel.table())
-    require(kernel.ensure(protected, 4096) == 'kept', 'idempotent ensure')
+    observe, kernel = sd.Kernel('public0'), sd.Kernel('public0', enforce=True)
+    require(observe.ensure(protected, 4096) == 'created', 'create')
+    require(observe.conforms(observe.table(), protected, 4096) == [], 'exact readback', rows=observe.table())
+    require(observe.ensure(protected, 4096) == 'kept', 'idempotent ensure')
     tests += ['TABLE_CREATED_EXACT', 'ENSURE_IDEMPOTENT']
 
     require(forwarded(LISTED, TARGET), 'unlisted SYN forwarded')
-    require(counters(kernel) == {'observed_behavior': 0, 'observed_block': 0}, 'no count before listing')
-    require(kernel.add('scan_behavior', LISTED, 60) and kernel.add('scan_block', LISTED, 60), 'add elements')
-    require(kernel.add('scan_behavior', ONLY_BEHAVIOR, 60), 'add behaviour-only element')
-    require(forwarded(LISTED, TARGET), 'OBSERVE never drops a listed SYN')
-    require(counters(kernel) == {'observed_behavior': 1, 'observed_block': 1}, 'listed SYN counted once per set',
-            counters=counters(kernel))
-    require(forwarded(ONLY_BEHAVIOR, TARGET), 'behaviour-only SYN forwarded')
-    require(counters(kernel) == {'observed_behavior': 2, 'observed_block': 1}, 'variant A counted apart from B')
-    tests += ['OBSERVE_SYN_FORWARDED_AND_COUNTED', 'VARIANT_A_B_COUNTERS']
-    for flags, label in ((18, 'SYNACK'), (16, 'ACK'), (24, 'DATA'), (4, 'RST'), (3, 'SYNFIN')):
-        require(forwarded(LISTED, TARGET, flags=flags), label + ' forwarded')
+    require(counters(observe) == (0, 0), 'no count before listing')
+    require(observe.set('scan_block', LISTED, 60) and observe.set('scan_record', RECORDED, 60), 'set elements')
+    require(forwarded(LISTED, TARGET) and forwarded(RECORDED, TARGET), 'observe never drops')
+    require(counters(observe) == (1, 1), 'listed SYN counted once', counters=counters(observe))
+    tests.append('OBSERVE_FORWARDS_AND_COUNTS')
+
+    # The kernel merges adjacent networks; the readback must still match the configuration.
+    split = tuple(ipaddress.ip_network(PROTECTED).subnets(prefixlen_diff=1)) + (ipaddress.ip_network('192.0.2.64/26'),
+                                                                               ipaddress.ip_network('192.0.2.128/25'))
+    observe.ensure(split, 4096)
+    require(observe.conforms(observe.table(), split, 4096) == [] and observe.ensure(split, 4096) == 'kept',
+            'merged networks', rows=observe.table())
+    require(observe.ensure(protected, 4096).startswith('replaced:'), 'back to one network')
+    tests.append('MERGED_NETWORKS_CONFORM')
+
+    # observe -> enforce: exact rules, one drop, no element carried into a blocking set.
+    require(observe.conforms(kernel.table(), protected, 4096) == [] != kernel.conforms(kernel.table(), protected, 4096),
+            'mode is part of the contract')
+    require(kernel.ensure(protected, 4096) == 'replaced:rules', 'mode change replaces the table')
+    require(kernel.conforms(kernel.table(), protected, 4096) == [], 'enforce readback', rows=kernel.table())
+    require(kernel.elements('scan_block') == {} and forwarded(LISTED, TARGET), 'enforce starts empty')
+    tests.append('MODE_CHANGE_STARTS_EMPTY')
+
+    require(kernel.set('scan_record', LISTED, 60) and forwarded(LISTED, TARGET), 'a recorded source is forwarded')
+    require(kernel.set('scan_block', LISTED, 60), 'escalate to a block')
+    require(kernel.elements('scan_record') == {}, 'one set per address')
+    before = counters(kernel)
+    require(not forwarded(LISTED, TARGET), 'blocked source: initial SYN dropped')
+    require(not forwarded(LISTED, TARGET, port=443), 'every port')
+    require(counters(kernel) == (before[0] + 2, before[1]), 'dropped SYN counted', counters=counters(kernel))
+    tests += ['RECORD_NEVER_DROPS', 'ENFORCE_DROPS_INITIAL_SYN']
+    for flags, label in ((18, 'SYNACK'), (16, 'ACK'), (24, 'DATA'), (4, 'RST'), (17, 'FINACK')):
+        require(forwarded(LISTED, TARGET, flags=flags), label + ' of an existing connection forwarded')
     require(forwarded(LISTED, '192.0.2.50'), 'unprotected destination forwarded')
-    require(counters(kernel) == {'observed_behavior': 2, 'observed_block': 1}, 'only initial SYN to protected counted',
-            counters=counters(kernel))
-    tests += ['NON_SYN_NOT_COUNTED', 'UNPROTECTED_NOT_COUNTED']
+    require(forwarded(CLEAN, TARGET) and forwarded(TARGET, LISTED), 'other sources and outbound SYN forwarded')
+    require(counters(kernel) == (before[0] + 2, before[1]), 'only initial SYN to protected counted')
+    tests += ['ESTABLISHED_TRAFFIC_FORWARDED', 'UNPROTECTED_AND_OUTBOUND_FORWARDED']
 
-    remaining = kernel.elements('scan_block')
-    require(LISTED in remaining and 0 < remaining[LISTED] <= 60, 'element TTL readback', elements=remaining)
-    run('nft', 'add', 'element', 'bridge', sd.TABLE, 'scan_behavior', '{ 198.51.100.9 timeout 2s }')
-    require('198.51.100.9' in kernel.elements('scan_behavior'), 'short element present')
+    require(kernel.set('scan_block', LISTED, 900), 'renew')
+    require(850 < kernel.elements('scan_block')[LISTED] <= 900, 'renewal extends the timeout',
+            elements=kernel.elements('scan_block'))
+    require(kernel.remove(LISTED) and kernel.remove(LISTED), 'release is idempotent')
+    require(forwarded(LISTED, TARGET), 'released source forwarded')
+    tests += ['TIMEOUT_RENEWAL', 'RELEASE']
+    run('nft', 'add', 'element', 'bridge', sd.TABLE, 'scan_block', '{ 198.51.100.9 timeout 2s }')
+    require(not forwarded('198.51.100.9', TARGET), 'short block')
     time.sleep(3.2)
-    require('198.51.100.9' not in kernel.elements('scan_behavior'), 'element expired in the kernel')
-    tests += ['ELEMENT_TTL_READBACK', 'KERNEL_EXPIRY_WITHOUT_CONTROLLER']
+    require(forwarded('198.51.100.9', TARGET) and '198.51.100.9' not in kernel.elements('scan_block'),
+            'block expired in the kernel')
+    tests.append('KERNEL_EXPIRY_WITHOUT_CONTROLLER')
 
-    # Atomic replacement (another size) keeps forwarding and starts empty.
+    # Atomic replacement within one mode keeps the running blocks.
+    require(kernel.set('scan_block', LISTED, 600), 'block before replacement')
     result = kernel.ensure(protected, 64)
     require(result.startswith('replaced:'), 'replacement', result=result)
-    require(forwarded(LISTED, TARGET), 'forwarding after replacement')
-    added = sum(kernel.add('scan_behavior', f'198.18.0.{n}', 60) for n in range(1, 66))
-    require(added == 64, 'set size bound enforced by the kernel', added=added)
+    require(500 < kernel.elements('scan_block').get(LISTED, 0) <= 600, 'remaining time carried over')
+    require(not forwarded(LISTED, TARGET) and forwarded(CLEAN, TARGET), 'block survives the replacement')
+    added = sum(kernel.set('scan_block', f'198.18.0.{n}', 60) for n in range(1, 66))
+    require(added == 63, 'set size bound enforced by the kernel', added=added)
     require(forwarded(CLEAN, TARGET), 'full set does not affect forwarding')
-    tests += ['ATOMIC_REPLACEMENT', 'SET_SIZE_BOUND']
-    kernel.ensure(protected, 4096)
+    tests += ['REPLACEMENT_KEEPS_BLOCKS', 'SET_SIZE_BOUND']
+
+    # Upgrade from version 1: its observe decisions never become blocks.
+    require(kernel.withdraw() == 'deleted', 'withdraw before the upgrade test')
+    kernel.nft('-f', '-', payload=version_1_table())
+    require(kernel.conforms(kernel.table(), protected, 4096) == ['legacy'], 'version 1 recognised')
+    require(kernel.ensure(protected, 4096) == 'replaced:legacy', 'upgrade')
+    require(kernel.conforms(kernel.table(), protected, 4096) == [] and forwarded(LISTED, TARGET), 'upgraded table')
+    tests.append('UPGRADE_FROM_VERSION_1')
 
     # Coexistence: IP intelligence (-250) drops first, the scan table never sees the packet.
     batch = ipi.nft_batch({'incoming': [IOC_LISTED + '/32'], 'outgoing': [], 'c2_ports': []},
                           create=True, ttl=3600, protected=[PROTECTED])
     ipi.nft('--file', '-', payload=batch)
-    kernel.add('scan_behavior', IOC_LISTED, 60)
+    kernel.set('scan_block', IOC_LISTED, 60)
     before = counters(kernel)
     require(not forwarded(IOC_LISTED, TARGET), 'IP intelligence still drops')
     require(counters(kernel) == before, 'scan table after the -250 DROP sees nothing', counters=counters(kernel))
     run('nft', 'delete', 'table', 'bridge', ipi.TABLE)
     tests.append('COEXISTS_WITH_IP_INTELLIGENCE')
 
-    # Service end to end with the real kernel.
+    # Service end to end with the real kernel. The detector treats documentation ranges
+    # as special sources; the ones used here are released for this run only.
+    sd.SPECIAL = tuple(net for net in sd.SPECIAL if str(net) != '198.51.100.0/24')
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         eve = root / 'eve.json'
         eve.write_bytes(b'')
         config = sd.load_config({
-            'schema': sd.SCHEMA, 'mode': 'observe', 'bridge': 'public0', 'sensor_id': 'lab',
+            'schema': sd.SCHEMA, 'mode': 'enforce', 'bridge': 'public0', 'sensor_id': 'lab',
             'protected_networks': [PROTECTED], 'own_networks': [],
             'eve_file': str(eve), 'ioc_file': str(root / 'ioc.json'), 'state_directory': str(root),
             'metrics_file': str(root / 'cs_public0_scan.prom'), 'decision_log': str(root / 'events.jsonl'),
-            'window_seconds': 600, 'min_pairs': 100, 'min_ports': 30, 'ttl_seconds': [900, 3600, 21600],
-            'repeat_window_seconds': 86400, 'set_size': 4096, 'max_decisions_per_minute': 60, 'whitelist': []})
+            'window_seconds': 600, 'min_pairs': 50, 'min_ports': 20, 'block_pairs': 120, 'block_techniques': 3,
+            'ttl_seconds': [900, 3600, 21600], 'repeat_window_seconds': 86400, 'set_size': 4096,
+            'max_decisions_per_minute': 60, 'whitelist': []})
         service = sd.Service(config, kernel=kernel)
         service.prepare()
         service.run(iterations=1)
         now = time.time()
+        scanner, simple = '198.51.100.10', '198.51.100.11'
         rows = []
-        for i in range(150):
-            start = sd.iso(now - 60 + i * 0.1).replace('Z', '+0000')
-            rows.append(json.dumps({'event_type': 'flow', 'proto': 'TCP', 'src_ip': '45.67.89.10', 'src_port': 40000,
-                                    'dest_ip': '203.0.113.%d' % (10 + i % 5), 'dest_port': 1000 + i,
-                                    'flow': {'start': start}, 'tcp': {'tcp_flags_ts': '02', 'tcp_flags_tc': '14'}}))
+        for source, count in ((scanner, 150), (simple, 60)):
+            for i in range(count):
+                start = sd.iso(now - 60 + i * 0.1).replace('Z', '+0000')
+                rows.append(json.dumps({'event_type': 'flow', 'proto': 'TCP', 'src_ip': source, 'src_port': 40000,
+                                        'dest_ip': '203.0.113.%d' % (10 + i % 5), 'dest_port': 1000 + i,
+                                        'flow': {'start': start}, 'tcp': {'tcp_flags_ts': '02', 'tcp_flags_tc': '14'}}))
         with open(eve, 'a', encoding='ascii') as f:
             f.write('\n'.join(rows) + '\n')
         service.run(iterations=2)
         service.follower.close()
         events = [json.loads(x) for x in (root / 'events.jsonl').read_text().splitlines()]
-        require([(e['remote_ip'], e['kernel'], e['action']) for e in events] == [('45.67.89.10', 'added', 'observe')],
-                'one decision event', events=events)
-        require('45.67.89.10' in kernel.elements('scan_behavior'), 'decision element in the kernel')
-        require(forwarded('45.67.89.10', TARGET), 'decided source still forwarded in OBSERVE')
+        require([(e['remote_ip'], e['action'], e['enforcement'], e['kernel']) for e in events]
+                == [(scanner, 'record', 'none', 'added'), (scanner, 'block', 'drop_syn', 'added'),
+                    (simple, 'record', 'none', 'added')], 'decision events', events=events)
+        require(not forwarded(scanner, TARGET) and forwarded(simple, TARGET), 'only the intense scan is blocked')
         metrics = (root / 'cs_public0_scan.prom').read_text()
-        require('45.67.89.10' not in metrics and 'cs_public0_scan_kernel_table_present 1' in metrics, 'metrics')
+        require('198.51.100.' not in metrics and 'cs_public0_scan_kernel_table_conforms 1' in metrics
+                and 'cs_public0_scan_enforcing 1' in metrics, 'metrics')
         restarted = sd.Service(config, kernel=kernel)
-        restarted.prepare()
-        require('45.67.89.10' in restarted.det.active, 'restart restores active decisions from the kernel')
-    tests += ['SERVICE_DECISION_EVENT', 'SERVICE_RESTART_RECOVERY']  # source outside special ranges
+        require(restarted.prepare() == 'kept' and set(restarted.det.active) == {IOC_LISTED, scanner},
+                'restart restores blocks from the kernel')
+        require(not forwarded(scanner, TARGET), 'block survives a restart')
+        path = root / 'config.json'
+        path.write_text(json.dumps(config))
+        os.chmod(path, 0o600)
+        require(sd.main(['verify', '--config', str(path)]) == 0, 'verify accepts the enforcing table')
+        require(sd.main(['unblock', '--config', str(path), '--address', scanner]) == 0, 'unblock')
+        require(forwarded(scanner, TARGET), 'unblocked source forwarded')
+        path.write_text(json.dumps({**config, 'mode': 'observe'}))
+        require(sd.main(['verify', '--config', str(path)]) == 1, 'verify reports a mode mismatch')
+    tests += ['SERVICE_BLOCKS_INTENSE_SCAN_ONLY', 'SERVICE_RESTART_RECOVERY', 'CLI_VERIFY_UNBLOCK']
 
     # Foreign table refused; withdraw removes only the own table.
     require(kernel.withdraw() == 'deleted' and kernel.table() is None, 'withdraw')
-    require(forwarded(LISTED, TARGET), 'forwarding after withdraw')
+    require(forwarded(LISTED, TARGET) and forwarded(IOC_LISTED, TARGET), 'forwarding after withdraw')
     run('nft', 'add', 'table', 'bridge', sd.TABLE, '{ comment "foreign-owner"; }')
     for action in (lambda: kernel.ensure(protected, 4096), kernel.withdraw):
         try:

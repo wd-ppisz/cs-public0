@@ -1,20 +1,23 @@
-"""Local inbound scan detector for the public0 bridge (ADR-067), OBSERVE only.
+"""Local inbound scan detector for the public0 bridge (ADR-067).
 
-Reads Suricata EVE flow records, counts distinct failed (target, port) pairs per
-external source in a sliding window and, when a source crosses the threshold,
-records one decision: a kernel set element with a TTL in an own nft table and
-one JSON line for the SIEM.
+Reads Suricata EVE: `flow` records give distinct failed (target, port) pairs per
+external source in a sliding window, `alert` records give the kinds of scanning
+techniques a source uses. When a source crosses a threshold the detector takes
+one decision: a kernel set element with a TTL in an own nft table and one JSON
+line for the SIEM.
 
-Version 1 implements no verdict. The own table only counts the initial inbound
-SYNs that a future ENFORCE mode would drop; it never drops, rejects, queues or
-redirects a packet. ENFORCE is refused by the configuration contract and needs a
-separate, reviewed version (ADR-067 E3).
+Two actions:
+  record -- a plain scan from an address on no IOC list, seen for the first time
+            in the repeat window. Never dropped.
+  block  -- the address is on an IOC list of the IP updater and scans, or it is on
+            no list and scans again, probes very many pairs, or combines several
+            kinds of techniques. Its further initial inbound SYNs are dropped
+            until the TTL ends.
 
-Two verdicts are recorded side by side:
-  behavior_only        -- behaviour threshold crossed, source on no IOC list;
-  behavior_reputation  -- behaviour threshold crossed AND the source is on an
-                          IOC list of the IP updater (variant B, the selected
-                          one). Reputation is necessary, never sufficient.
+Three modes: `off`; `observe` takes the same decisions but the table has no
+verdict and only counts; `enforce` adds one drop rule for the block set. Only the
+initial inbound TCP SYN to a protected network is ever dropped: established
+connections, other protocols and outbound traffic are never touched.
 """
 from __future__ import annotations
 
@@ -34,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 _HERE = str(pathlib.Path(__file__).resolve().parent)
 if _HERE not in sys.path:
@@ -42,40 +46,65 @@ if _HERE not in sys.path:
 
 from egress_model import IOC, MAX_RECORD, strict_json, timestamp  # noqa: E402
 
-SCHEMA = 'cs-public0-scan-v1'
-EVENT_SCHEMA = 'cs-public0-scan-decision-v1'
+SCHEMA = 'cs-public0-scan-v2'
+EVENT_SCHEMA = 'cs-public0-scan-decision-v2'
+# Unchanged on purpose: the history of version 1 stays readable after an upgrade.
 STATE_SCHEMA = 'cs-public0-scan-state-v1'
-VERSION = '1'
+VERSION = '2'
 TABLE = 'cs_public0_scan'
-OWNER = 'cs-public0-scan-v1-observe'
+OWNER = 'cs-public0-scan-v2'
+# Tables of older versions are ours: replaced on upgrade, removed by withdraw.
+LEGACY_OWNERS = ('cs-public0-scan-v1-observe',)
 CHAIN = 'public0_forward'
 # Between IP intelligence (-250, IPsum/Spamhaus DROP) and the NFQUEUE (-240).
 PRIORITY = -245
-# Set -> counter. scan_behavior holds every decision (variant A, comparison),
-# scan_block only behaviour AND reputation (variant B, the selected policy).
-SETS = {'scan_behavior': 'observed_behavior', 'scan_block': 'observed_block'}
-VERDICTS = ('behavior_only', 'behavior_reputation')
+# Set -> counter, in rule order. scan_block holds sources with a block decision (its
+# rule drops in enforce), scan_record sources that were only recorded.
+SETS = {'scan_block': 'block_syn', 'scan_record': 'record_syn'}
+ACTIONS = ('record', 'block')
+REPUTATION = ('match', 'none', 'unavailable')
+REASONS = ('reputation', 'repeat', 'volume', 'techniques')
+TECHNIQUES = ('port_probe', 'packet_anomaly', 'protocol_probe', 'application_probe')
 SPECIAL = tuple(ipaddress.ip_network(x) for x in (
     '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16',
     '172.16.0.0/12', '192.0.0.0/24', '192.0.2.0/24', '192.168.0.0/16',
     '198.18.0.0/15', '198.51.100.0/24', '203.0.113.0/24', '224.0.0.0/3'))
 FLOW_CLASSES = ('failed', 'handshake', 'no_syn', 'excluded', 'unprotected', 'late',
                 'from_active', 'held', 'invalid')
-GAP_REASONS = ('rotated', 'truncated', 'oversize', 'partial', 'missing')
+GAP_REASONS = ('rotated', 'truncated', 'oversize', 'partial', 'missing', 'backlog')
 TCP_FIN, TCP_SYN, TCP_RST, TCP_ACK = 0x01, 0x02, 0x04, 0x10
 MAX_READ = 8 * 1024 * 1024
+# Unread EVE above this is skipped and counted: evidence that old must not decide anything.
+MAX_BACKLOG = 64 * 1024 * 1024
 MAX_SOURCES = 20000
 MAX_TOTAL_PAIRS = 400000
 MAX_HISTORY_SOURCES = 8192
 MAX_HISTORY_PER_SOURCE = 16
 MAX_DECISION_LOG = 8 * 1024 * 1024
+# Evidence from the future (clock step) must not push the window past real evidence.
+MAX_CLOCK_SKEW = 60
+# EVE writes a failed flow only after it is closed; evidence delayed longer than this
+# (a backlog) shortens the window instead of being treated as current.
+MAX_EVIDENCE_DELAY = 120
+# After the decision fuse or a failed kernel update the source is evaluated again.
+RETRY_SECONDS = 60
 SWEEP_SECONDS = 15
 METRICS_SECONDS = 15
 IOC_CHECK_SECONDS = 30
 DATE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}\Z')
 NAME = re.compile(r'[A-Za-z0-9_.-]{1,15}\Z')
-# Cheap byte prefilter, independent of JSON spacing; the parser decides.
-PREFILTER = (b'"flow"', b'"TCP"')
+# Cheap byte prefilters, independent of JSON spacing; the parser decides.
+FLOW_PREFILTER = (b'"flow"', b'"TCP"')
+ALERT_PREFILTER = b'"alert"'
+# Kinds of techniques from Suricata signature names (Emerging Threats, GPL and engine
+# events). Kinds are counted, not signatures: probing a few database ports raises
+# several signatures but is one technique. A reputation signature says who the source
+# is, not what it does, so it is no technique.
+SIG_REPUTATION = re.compile(r'POOR REPUTATION|^ET (CINS|COMPROMISED|DROP|DSHIELD|TOR|CIARMY|BOTCC|RBN)\b')
+SIG_PORT = re.compile(r'SUSPICIOUS INBOUND|POTENTIAL (VNC|SSH) SCAN|^ET SCAN (RAPID|BEHAVIORAL UNUSUALLY FAST)\b')
+SIG_PACKET = re.compile(r'^SURICATA (AF-PACKET|CHDLC|ERSPAN|ESP|ETHERTYPE|FRAG|GENEVE|GRE|ICMPV4|ICMPV6|IEEE802|'
+                        r'IPV4|IPV6|LTNULL|MPLS|NSH|PPP|PPPOE|SCTP|SLL|STREAM|TCP|TCPV4|TCPV6|UDP|UDPV4|UDPV6|'
+                        r'VLAN|VNTAG|VXLAN)\b')
 
 
 def require(value, message):
@@ -109,6 +138,11 @@ def network_list(values, *, minimum, maximum, min_prefix):
         require(net.version == 4 and net.prefixlen >= min_prefix and str(net) == value, 'canonical IPv4 network')
         out.append(net)
     return tuple(out)
+
+
+def merged(networks):
+    """Same addresses as the kernel keeps them: auto-merge joins adjacent and nested prefixes."""
+    return list(ipaddress.collapse_addresses(networks))
 
 
 def day_end(value):
@@ -145,7 +179,8 @@ def whitelist_entries(values):
 
 CONFIG_KEYS = {'schema', 'mode', 'bridge', 'sensor_id', 'protected_networks', 'own_networks',
                'eve_file', 'ioc_file', 'state_directory', 'metrics_file', 'decision_log',
-               'window_seconds', 'min_pairs', 'min_ports', 'ttl_seconds', 'repeat_window_seconds',
+               'window_seconds', 'min_pairs', 'min_ports', 'block_pairs', 'block_techniques',
+               'ttl_seconds', 'repeat_window_seconds',
                'set_size', 'max_decisions_per_minute', 'whitelist'}
 
 
@@ -154,8 +189,7 @@ def load_config(raw):
     config = json.loads(raw) if isinstance(raw, (bytes, str)) else raw
     require(isinstance(config, dict) and set(config) == CONFIG_KEYS, 'configuration fields')
     require(config['schema'] == SCHEMA, 'configuration schema')
-    # ADR-067: only OBSERVE is approved. Refuse anything that could drop.
-    require(config['mode'] in ('observe', 'off'), 'mode must be observe or off; enforce is not implemented in v1')
+    require(config['mode'] in ('observe', 'enforce', 'off'), 'mode must be observe, enforce or off')
     require(isinstance(config['bridge'], str) and NAME.fullmatch(config['bridge']), 'bridge name')
     require(isinstance(config['sensor_id'], str) and re.fullmatch(r'[a-z0-9-]{1,32}', config['sensor_id']),
             'sensor id')
@@ -167,6 +201,10 @@ def load_config(raw):
     integer(config['window_seconds'], 60, 3600)
     integer(config['min_pairs'], 10, 10000)
     integer(config['min_ports'], 2, config['min_pairs'])
+    # The volume threshold is an escalation of the scan threshold, never below it.
+    integer(config['block_pairs'], config['min_pairs'], 20000)
+    # One kind is what every scan has; it must never be enough to block.
+    integer(config['block_techniques'], 2, len(TECHNIQUES))
     ttl = config['ttl_seconds']
     require(isinstance(ttl, list) and 1 <= len(ttl) <= 6, 'TTL ladder bound')
     previous = 0
@@ -176,6 +214,7 @@ def load_config(raw):
         require(value > previous, 'TTL ladder must increase')
         previous = value
     integer(config['repeat_window_seconds'], 3600, 7 * 86400)
+    require(config['repeat_window_seconds'] > config['window_seconds'], 'repeat window must exceed the scan window')
     integer(config['set_size'], 64, 65536)
     integer(config['max_decisions_per_minute'], 1, 600)
     whitelist_entries(config['whitelist'])
@@ -203,10 +242,14 @@ def classify(raw, scope):
     """Return (class, src, dst, port, start) for an inbound TCP EVE flow, or None.
 
     failed    -- client SYN, handshake not completed (no reply, RST, or a scanner
-                 that answers SYN-ACK with RST);
-    handshake -- client SYN, server SYN-ACK and a client ACK.
-    The classification matches the ADR-067 calibration on sda/sdd EVE."""
-    if not all(token in raw for token in PREFILTER):
+                 that answers SYN-ACK with RST or RST+ACK);
+    handshake -- client SYN, server SYN-ACK and a client ACK;
+    no_syn    -- no usable evidence of an attempt: no client SYN, midstream, unknown
+                 server flags or a gap in the observed stream.
+
+    `flow.exception_policy` is no sign of a gap: with a configured midstream policy
+    Suricata writes it to ordinary flows too."""
+    if not all(token in raw for token in FLOW_PREFILTER):
         return None
     try:
         row = strict_json(raw.rstrip(b'\r\n'))
@@ -221,30 +264,80 @@ def classify(raw, scope):
         start = timestamp(row['flow']['start'])
         tcp = row.get('tcp') or {}
         require(isinstance(tcp, dict), 'tcp object')
-    except (KeyError, TypeError, ValueError, ipaddress.AddressValueError):
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
         return ('invalid', None, None, None, None)
     if not Scope.inside(dst, scope.protected):
         return ('unprotected', None, None, None, None)
     if Scope.inside(src, scope.excluded):
         return ('excluded', None, None, None, None)
     client = flags(tcp.get('tcp_flags_ts'))
-    server = flags(tcp.get('tcp_flags_tc')) or 0
-    if client is None or not client & TCP_SYN or tcp.get('midstream'):
+    server = flags(tcp.get('tcp_flags_tc'))
+    if client is None or server is None or not client & TCP_SYN or tcp.get('midstream'):
         return ('no_syn', None, None, None, None)
-    if client & TCP_ACK and server & (TCP_SYN | TCP_ACK) == (TCP_SYN | TCP_ACK):
+    sent = row['flow'].get('pkts_toserver')
+    # Flags are OR-ed over the flow: SYN and RST+ACK alone is a refusal, not a handshake.
+    refused = client & TCP_RST and type(sent) is int and sent <= 2
+    if client & TCP_ACK and server & (TCP_SYN | TCP_ACK) == (TCP_SYN | TCP_ACK) and not refused:
         return ('handshake', str(src), str(dst), port, start)
+    if tcp.get('ts_gap') or tcp.get('tc_gap'):
+        return ('no_syn', None, None, None, None)
     return ('failed', str(src), str(dst), port, start)
 
 
+def technique(signature):
+    """Kind of scanning technique for a signature name; None for reputation signatures."""
+    name = signature.upper()
+    if SIG_REPUTATION.search(name):
+        return None
+    if SIG_PORT.search(name):
+        return 'port_probe'
+    if SIG_PACKET.search(name):
+        return 'packet_anomaly'
+    if name.startswith('SURICATA '):
+        # Remaining engine events come from application layer parsers (TLS, HTTP, ...).
+        return 'protocol_probe'
+    return 'application_probe'
+
+
+def classify_alert(raw, scope):
+    """Return (src, kind, time) for an alert raised by an external client, or None.
+
+    The alert must be on a packet of the flow initiator: an alert on the reply of a
+    server that a protected guest contacted says nothing about scanning."""
+    if ALERT_PREFILTER not in raw:
+        return None
+    try:
+        row = strict_json(raw.rstrip(b'\r\n'))
+        if row.get('event_type') != 'alert' or ':' in row['src_ip'] or ':' in row['dest_ip']:
+            return None
+        src = ipaddress.IPv4Address(row['src_ip'])
+        dst = ipaddress.IPv4Address(row['dest_ip'])
+        if not Scope.inside(dst, scope.protected) or Scope.inside(src, scope.excluded):
+            return None
+        flow = row.get('flow')
+        if row.get('direction') == 'to_client' or (flow is not None and flow.get('src_ip') != row['src_ip']):
+            return None
+        kind = technique(bounded_text(row['alert']['signature'], 1024))
+        seen = timestamp(row['timestamp'])
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        return None
+    return None if kind is None else (str(src), kind, seen)
+
+
 class Track:
-    __slots__ = ('pairs', 'ports', 'last', 'handshakes', 'hold_until')
+    __slots__ = ('pairs', 'ports', 'last', 'handshakes', 'skip_until', 'retry_at', 'record_at')
 
     def __init__(self):
         self.pairs = {}
         self.ports = {}
         self.last = 0.0
         self.handshakes = 0
-        self.hold_until = 0.0
+        # Whitelisted source: evidence is not collected until then.
+        self.skip_until = 0.0
+        # Decision fuse: evidence is collected, the decision waits until then. A delayed
+        # record (record_at) does not delay a block.
+        self.retry_at = 0.0
+        self.record_at = 0.0
 
 
 class Detector:
@@ -261,28 +354,46 @@ class Detector:
         self.min_ports = config['min_ports']
         self.ladder = list(config['ttl_seconds'])
         self.repeat_window = config['repeat_window_seconds']
+        # Accepted evidence may be this old and must still find the previous occurrence.
+        self.history_seconds = self.repeat_window + self.window + MAX_EVIDENCE_DELAY
         self.rate = config['max_decisions_per_minute']
         self.whitelist = whitelist_entries(config['whitelist'])
-        self.pair_cap = max(4 * self.min_pairs, 256)
+        self.block_pairs = config['block_pairs']
+        self.block_techniques = config['block_techniques']
+        # Above the caps the oldest evidence is dropped; both thresholds stay reachable.
+        self.pair_cap = max(4 * self.min_pairs, 2 * self.block_pairs, 256)
         self.port_cap = max(4 * self.min_ports, 64)
         self.max_sources = max_sources
         self.max_pairs = max_pairs
         self.tracks = collections.OrderedDict()
+        # src -> {kind: time of the last alert}; alerts usually precede the flow record.
+        self.kinds = collections.OrderedDict()
         self.total_pairs = 0
         self.clock = 0.0
+        self.wall = 0.0
+        # Block decisions: src -> end. Recorded sources stay under evaluation.
         self.active = {}
+        # src -> times of scan occurrences in the repeat window.
         self.history = {}
         self.recent = collections.deque()
+        # State before the last block, for a block the kernel refused.
+        self.undo = None
         self.ioc = None
         # Replay evaluates a stored IOC snapshot at its own time, not at the evidence clock.
         self.reputation_time = None
         self.flows = collections.Counter()
         self.counts = collections.Counter()
         self.detection_sum = 0.0
+        self.delay_sum = 0.0
+
+    def exception_end(self, src, now):
+        """End of the whitelist exception valid now; 0 without one."""
+        address = ipaddress.IPv4Address(src)
+        return max((float('inf') if until is None else until for net, until in self.whitelist
+                    if address in net and (until is None or now < until)), default=0.0)
 
     def whitelisted(self, src, now):
-        address = ipaddress.IPv4Address(src)
-        return any(address in net and (until is None or now < until) for net, until in self.whitelist)
+        return self.exception_end(src, now) > now
 
     def whitelist_state(self, now):
         active = sum(1 for _, until in self.whitelist if until is None or now < until)
@@ -296,7 +407,8 @@ class Detector:
         match = self.ioc.match(src, now)
         if not match:
             return 'none', []
-        return 'match', sorted({x['name'] for x in match['matched_sources']})
+        # Older snapshot formats do not name the matching list.
+        return 'match', sorted({x['name'] for x in match.get('matched_sources', [])})
 
     def _drop_track(self, src):
         track = self.tracks.pop(src, None)
@@ -320,18 +432,53 @@ class Detector:
         track.ports = {k: t for k, t in track.ports.items() if t >= cutoff}
         self.total_pairs -= before - len(track.pairs)
 
+    def _suspicious(self, track):
+        return ((len(track.pairs) >= self.min_pairs and len(track.ports) >= self.min_ports)
+                or len(track.pairs) >= self.block_pairs)
+
+    def _repeated(self, track, last, seen):
+        """Scan threshold met again a full window after the last occurrence, by newer evidence alone."""
+        return (seen >= last + self.window
+                and sum(1 for t in track.pairs.values() if t > last) >= self.min_pairs
+                and sum(1 for t in track.ports.values() if t > last) >= self.min_ports)
+
+    def _wall_clock(self, now):
+        """After the wall clock was set back nothing kept may lie in the future.
+
+        Evidence of the open window is dropped (fail-open); blocks keep their remaining
+        time and occurrences their age."""
+        back = self.wall - now
+        if back > MAX_CLOCK_SKEW:
+            self.tracks.clear()
+            self.kinds.clear()
+            self.total_pairs = 0
+            self.active = {src: end - back for src, end in self.active.items()}
+            self.history = {src: [t - back for t in times] for src, times in self.history.items()}
+            self.clock = now
+        self.wall = now
+
+    def _advance(self, seen, now):
+        """Evidence clock: monotonic, never far behind the wall clock."""
+        self.clock = max(self.clock, seen, now - MAX_EVIDENCE_DELAY)
+
+    def techniques(self, src):
+        cutoff = self.clock - self.window
+        return sorted(k for k, t in self.kinds.get(src, {}).items() if t >= cutoff)
+
     def observe(self, kind, src, dst, port, start, now):
         """Account one classified flow. Returns a decision dict or None."""
         if kind not in ('failed', 'handshake'):
             self.flows[kind] += 1
             return None
-        expires = self.active.get(src)
-        if expires is not None and expires > now:
+        if start > now + MAX_CLOCK_SKEW:
+            self.flows['invalid'] += 1
+            return None
+        self._wall_clock(now)
+        if self.active.get(src, 0.0) > now:
             self.flows['from_active'] += 1
             return None
-        self.clock = max(self.clock, start)
-        cutoff = self.clock - self.window
-        if start < cutoff:
+        self._advance(start, now)
+        if start < self.clock - self.window:
             self.flows['late'] += 1
             return None
         track = self.tracks.get(src)
@@ -343,8 +490,9 @@ class Detector:
         self.flows[kind] += 1
         if kind == 'handshake':
             track.handshakes += 1
+            self._evict()
             return None
-        if track.hold_until > now:
+        if track.skip_until > now:
             self.flows['held'] += 1
             return None
         pair = (dst, port)
@@ -357,65 +505,135 @@ class Detector:
             self.total_pairs -= 1
         if len(track.ports) > self.port_cap:
             self._trim(track.ports, self.port_cap)
-        decision = None
-        if len(track.pairs) >= self.min_pairs and len(track.ports) >= self.min_ports:
-            self._prune(track, cutoff)
-            if len(track.pairs) >= self.min_pairs and len(track.ports) >= self.min_ports:
-                decision = self._decide(src, track, start, now)
+        decision = self._check(src, track, start, now)
         self._evict()
         return decision
 
-    def _decide(self, src, track, reached, now):
-        if self.whitelisted(src, now):
-            self.counts['whitelist_hits'] += 1
-            track.hold_until = now + self.window
+    def observe_alert(self, src, kind, seen, now):
+        """Account one technique kind; it may complete the evidence of a tracked scan."""
+        self.counts['technique:' + kind] += 1
+        self._wall_clock(now)
+        if seen > now + MAX_CLOCK_SKEW or self.active.get(src, 0.0) > now:
             return None
-        while self.recent and self.recent[0] <= now - 60:
+        self._advance(seen, now)
+        kinds = self.kinds.setdefault(src, {})
+        self.kinds.move_to_end(src)
+        kinds[kind] = max(kinds.get(kind, seen), seen)
+        while len(self.kinds) > self.max_sources:
+            self.kinds.popitem(last=False)
+        track = self.tracks.get(src)
+        if track is None or track.skip_until > now:
+            return None
+        return self._check(src, track, seen, now)
+
+    def _check(self, src, track, reached, now):
+        if track.retry_at > now or not self._suspicious(track):
+            return None
+        self._prune(track, self.clock - self.window)
+        return self._decide(src, track, reached, now) if self._suspicious(track) else None
+
+    def _decide(self, src, track, reached, now):
+        exception = self.exception_end(src, now)
+        if exception > now:
+            self.counts['whitelist_hits'] += 1
+            self.total_pairs -= len(track.pairs)
+            track.pairs, track.ports = {}, {}
+            track.skip_until = min(now + self.window, exception)
+            return None
+        # Evidence time on both sides: EVE delay must not hide a repetition.
+        previous = [t for t in self.history.get(src, []) if t > reached - self.repeat_window]
+        status, sources = self.reputation(src, now)
+        kinds = self.techniques(src)
+        reasons = []
+        if status == 'match':
+            reasons.append('reputation')
+        # Time of this source's own evidence; the shared clock may already be ahead of it.
+        seen = max(track.last, reached)
+        if previous and self._repeated(track, previous[-1], seen):
+            # Evidence of the recorded threshold itself never counts as its repetition.
+            reasons.append('repeat')
+        if len(track.pairs) >= self.block_pairs:
+            reasons.append('volume')
+        if len(kinds) >= self.block_techniques:
+            reasons.append('techniques')
+        if not reasons and previous:
+            return None  # already recorded, nothing new
+        action = 'block' if reasons else 'record'
+        if action == 'record' and track.record_at > now:
+            return None
+        while self.recent and not now - 60 < self.recent[0] <= now:
             self.recent.popleft()
-        if len(self.recent) >= self.rate:
-            # Safety fuse: a burst of decisions means a flood or spoofing, not scanners.
+        # Safety fuse: a burst of decisions means a flood or spoofing, not scanners.
+        # Records drop nothing, so they may use only half of it; the rest is kept for blocks.
+        if len(self.recent) >= (self.rate if action == 'block' else max(1, self.rate // 2)):
             self.counts['rate_limited'] += 1
-            track.hold_until = now + self.window
+            if action == 'block':
+                track.retry_at = now + RETRY_SECONDS
+            else:
+                track.record_at = now + RETRY_SECONDS
             return None
         self.recent.append(now)
-        status, sources = self.reputation(src, now)
-        verdict = 'behavior_reputation' if status == 'match' else 'behavior_only'
-        previous = [t for t in self.history.get(src, []) if t > now - self.repeat_window]
-        ttl = self.ladder[min(len(previous), len(self.ladder) - 1)]
+        # A block that escalates a record of the same scan is the same occurrence.
+        occurrences = [t for t in previous if t + self.window <= seen]
+        ttl = self.ladder[min(len(occurrences), len(self.ladder) - 1)]
         first = min(track.pairs.values())
         decision = {
-            'src_ip': src, 'verdict': verdict,
+            'src_ip': src, 'action': action, 'reasons': reasons, 'techniques': kinds,
             'reputation': {'status': status, 'sources': sources},
             'failed_pairs': len(track.pairs), 'ports': len(track.ports),
             'targets': len({d for d, _ in track.pairs}), 'handshakes': track.handshakes,
             'first_attempt_unix': first, 'threshold_unix': reached,
             'detection_seconds': round(max(0.0, reached - first), 3),
-            'decided_unix': now, 'ttl_seconds': ttl, 'repeat': len(previous),
+            'delay_seconds': round(max(0.0, now - reached), 3),
+            'decided_unix': now, 'ttl_seconds': ttl, 'repeat': len(occurrences),
             'expires_unix': now + ttl,
-            'sets': ['scan_behavior', 'scan_block'] if verdict == 'behavior_reputation' else ['scan_behavior'],
         }
-        self._drop_track(src)
-        self.history[src] = (previous + [now])[-MAX_HISTORY_PER_SOURCE:]
+        self.undo = (src, track, self.kinds.get(src), self.history.get(src))
+        self.history[src] = (occurrences + [seen])[-MAX_HISTORY_PER_SOURCE:]
         if len(self.history) > MAX_HISTORY_SOURCES:
             oldest = sorted(self.history, key=lambda k: self.history[k][-1])
             for key in oldest[:len(self.history) - MAX_HISTORY_SOURCES]:
                 del self.history[key]
-        self.active[src] = now + ttl
-        self.counts['decisions:' + verdict] += 1
+        if action == 'block':
+            self._drop_track(src)
+            self.kinds.pop(src, None)
+            self.active[src] = now + ttl
+            for reason in reasons:
+                self.counts['reason:' + reason] += 1
+        self.counts['decisions:%s:%s' % (action, status)] += 1
         self.detection_sum += decision['detection_seconds']
+        self.delay_sum += decision['delay_seconds']
         return decision
 
+    def block_failed(self, now):
+        """The kernel refused the last block: keep its evidence and decide again later."""
+        src, track, kinds, history = self.undo
+        self.active.pop(src, None)
+        self._drop_track(src)
+        self.tracks[src] = track
+        self.total_pairs += len(track.pairs)
+        track.retry_at = now + RETRY_SECONDS
+        if kinds is not None:
+            self.kinds[src] = kinds
+        if history is None:
+            self.history.pop(src, None)
+        else:
+            self.history[src] = history
+
     def sweep(self, now):
+        self._wall_clock(now)
         cutoff = self.clock - self.window
         for src in list(self.tracks):
             track = self.tracks[src]
             self._prune(track, cutoff)
-            if not track.pairs and track.last < cutoff and track.hold_until <= now:
+            if not track.pairs and track.last < cutoff and track.skip_until <= now:
                 self._drop_track(src)
+        for src in [k for k, v in self.kinds.items() if max(v.values()) < cutoff]:
+            del self.kinds[src]
         for src in [k for k, v in self.active.items() if v <= now]:
             del self.active[src]
         for src in list(self.history):
-            kept = [t for t in self.history[src] if t > now - self.repeat_window]
+            kept = [t for t in self.history[src] if t > now - self.history_seconds]
             if kept:
                 self.history[src] = kept
             else:
@@ -438,6 +656,15 @@ class Follower:
         self.buf = b''
         self.discarding = False
         self.started = False
+        self.lost = False
+
+    @property
+    def available(self):
+        return self.f is not None and not self.lost
+
+    def backlog(self):
+        """Unread bytes of the open file."""
+        return 0 if self.f is None else max(0, os.fstat(self.f.fileno()).st_size - self.f.tell())
 
     def _open(self, at_end):
         fd = os.open(self.path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
@@ -465,6 +692,11 @@ class Follower:
             except FileNotFoundError:
                 self.gaps['missing'] += 1
                 return []
+        if self.backlog() > MAX_BACKLOG:
+            self.gaps['backlog'] += 1
+            self.f.seek(0, os.SEEK_END)
+            self.buf = b''
+            self.discarding = True
         chunk = self.f.read(limit)
         if not chunk:
             self._check_rotation()
@@ -492,7 +724,10 @@ class Follower:
         try:
             info = os.stat(self.path)
         except FileNotFoundError:
+            # Between the two steps of a rotation this is normal; a lasting loss raises the alert.
+            self.lost = True
             return
+        self.lost = False
         if (info.st_dev, info.st_ino) != self.inode:
             # Old descriptor already read to its end: switch to the new file.
             if self.buf:
@@ -513,10 +748,12 @@ class Follower:
 
 
 class Kernel:
-    """Own nft table: one forward chain, two timeout sets, counters, no verdicts."""
+    """Own nft table: one forward chain, two timeout sets, counters and, in enforce
+    mode only, one drop verdict for the initial inbound SYN of a blocked source."""
 
-    def __init__(self, bridge, *, runner=None):
+    def __init__(self, bridge, *, enforce=False, runner=None):
         self.bridge = bridge
+        self.enforce = enforce
         self.runner = runner or self._run
 
     @staticmethod
@@ -530,7 +767,7 @@ class Kernel:
                     'nft operation failed: ' + result.stderr.decode(errors='replace')[:300])
         return result
 
-    def create_batch(self, protected, size, replace=False):
+    def create_batch(self, protected, size, replace=False, carry=None):
         out = []
         if replace:
             out.append(f'delete table bridge {TABLE}')
@@ -545,11 +782,20 @@ class Kernel:
         prefix = (f'add rule bridge {TABLE} {CHAIN} meta ibrname "{self.bridge}" '
                   f'meta obrname "{self.bridge}" ether type ip ip daddr @protected ')
         for name, counter in SETS.items():
-            # Counter only: OBSERVE measures what ENFORCE would drop.
+            verdict = 'drop ' if self._drops(name) else ''
             out.append(prefix + f'ip saddr @{name} tcp flags & (fin | syn | rst | ack) == syn '
-                       f'counter name {counter} comment "{OWNER}:{name}"')
-        out.append(f'add element bridge {TABLE} protected {{ ' + ', '.join(str(x) for x in protected) + ' }')
+                       f'counter name {counter} {verdict}comment "{OWNER}:{name}"')
+        out.append(f'add element bridge {TABLE} protected {{ ' + ', '.join(str(x) for x in merged(protected)) + ' }')
+        for name, elements in (carry or {}).items():
+            for address, remaining in list(elements.items())[:size]:
+                if remaining > 0:
+                    out.append(f'add element bridge {TABLE} {name} {{ {address} timeout {remaining}s }}')
+        # Every update needs `destroy element`: refuse an old kernel here, not at the first decision.
+        out.append(f'destroy element bridge {TABLE} scan_block {{ 192.0.2.1 }}')
         return ('\n'.join(out) + '\n').encode()
+
+    def _drops(self, name):
+        return self.enforce and name == 'scan_block'
 
     def table(self):
         result = self.nft('-j', 'list', 'table', 'bridge', TABLE, check=False)
@@ -566,8 +812,10 @@ class Kernel:
         """Exact structural contract. Returns a list of differences (empty = owned and exact)."""
         problems = []
         table = [x['table'] for x in rows if 'table' in x]
-        if len(table) != 1 or table[0].get('comment') != OWNER:
+        if len(table) != 1 or table[0].get('comment') not in (OWNER, *LEGACY_OWNERS):
             return ['foreign']
+        if table[0]['comment'] != OWNER:
+            return ['legacy']
         sets = {x['set']['name']: x['set'] for x in rows if 'set' in x}
         if set(sets) != {'protected', *SETS}:
             problems.append('sets')
@@ -580,14 +828,17 @@ class Kernel:
                         or row.get('size') != size):
                     problems.append(name + ' set type')
             members = []
-            for elem in sets['protected'].get('elem', []):
-                if isinstance(elem, dict) and 'prefix' in elem:
-                    members.append(f"{elem['prefix']['addr']}/{elem['prefix']['len']}")
-                elif isinstance(elem, str):
-                    members.append(elem + '/32')
-                else:
-                    members.append(repr(elem))
-            if sorted(members) != sorted(str(x) for x in protected):
+            try:
+                for elem in sets['protected'].get('elem', []):
+                    if isinstance(elem, dict) and 'prefix' in elem:
+                        members.append(ipaddress.IPv4Network((elem['prefix']['addr'], elem['prefix']['len'])))
+                    elif isinstance(elem, dict) and 'range' in elem:
+                        members += ipaddress.summarize_address_range(*(ipaddress.IPv4Address(x) for x in elem['range']))
+                    else:
+                        members.append(ipaddress.IPv4Network(elem))
+            except (KeyError, TypeError, ValueError):
+                members = []
+            if merged(members) != merged(protected):
                 problems.append('protected members')
         chains = [x['chain'] for x in rows if 'chain' in x]
         if (len(chains) != 1 or chains[0].get('name') != CHAIN or chains[0].get('hook') != 'forward'
@@ -601,7 +852,8 @@ class Kernel:
             {'match': {'op': '==', 'left': {'payload': {'protocol': 'ip', 'field': 'saddr'}}, 'right': '@' + name}},
             {'match': {'op': '==', 'left': {'&': [{'payload': {'protocol': 'tcp', 'field': 'flags'}},
                                                 ['fin', 'syn', 'rst', 'ack']]}, 'right': 'syn'}},
-            {'counter': counter}]) for name, counter in SETS.items()]
+            {'counter': counter}] + ([{'drop': None}] if self._drops(name) else []))
+            for name, counter in SETS.items()]
         if [(r.get('comment'), r.get('expr')) for r in rules] != expected:
             problems.append('rules')
         if {x['counter']['name'] for x in rows if 'counter' in x} != set(SETS.values()):
@@ -620,9 +872,14 @@ class Kernel:
             raise ValueError('scan table exists with a foreign owner; refusing to change it')
         if not problems:
             return 'kept'
-        # Own table with another structure (upgrade or config change): replace atomically.
-        # It holds no verdicts, so the replacement never changes forwarding.
-        batch = self.create_batch(protected, size, replace=True)
+        # Own table with another structure (upgrade, config or mode change): replace it in one
+        # transaction. Blocks survive a change within one mode; a mode switch starts empty,
+        # because an element decided in observe was never announced as a block.
+        carry = None
+        dropping = any('drop' in expr for x in rows if 'rule' in x for expr in x['rule'].get('expr', []))
+        if problems != ['legacy'] and dropping == self.enforce:
+            carry = {name: self._elements(rows, name) for name in SETS}
+        batch = self.create_batch(protected, size, replace=True, carry=carry)
         self.nft('--check', '-f', '-', payload=batch)
         self.nft('-f', '-', payload=batch)
         return 'replaced:' + ','.join(problems)
@@ -632,26 +889,42 @@ class Kernel:
         if rows is None:
             return 'absent'
         table = [x['table'] for x in rows if 'table' in x]
-        require(len(table) == 1 and table[0].get('comment') == OWNER, 'refusing to delete a foreign scan table')
+        require(len(table) == 1 and table[0].get('comment') in (OWNER, *LEGACY_OWNERS),
+                'refusing to delete a foreign scan table')
         self.nft('delete', 'table', 'bridge', TABLE)
         return 'deleted'
 
-    def add(self, name, address, ttl):
-        require(name in SETS, 'unknown set')
-        require(str(ipaddress.IPv4Address(address)) == address, 'canonical address')
-        integer(ttl, 60, 21600)
-        result = self.nft('add', 'element', 'bridge', TABLE, name, '{ ' + address + f' timeout {ttl}s' + ' }',
-                          check=False)
-        return result.returncode == 0
+    def _change(self, lines):
+        """One transaction; False when the kernel or nft refused it."""
+        try:
+            return self.nft('-f', '-', payload=('\n'.join(lines) + '\n').encode(), check=False).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
 
-    def elements(self, name):
-        """Address -> remaining seconds, from the kernel (restart recovery)."""
-        result = self.nft('-j', 'list', 'set', 'bridge', TABLE, name, check=False)
-        if result.returncode:
-            return {}
+    @staticmethod
+    def _clear(address):
+        require(str(ipaddress.IPv4Address(address)) == address, 'canonical address')
+        return [f'destroy element bridge {TABLE} {name} {{ {address} }}' for name in SETS]
+
+    def set(self, name, address, ttl):
+        """Put the address in exactly one set with a fresh timeout.
+
+        `add` alone keeps the old timeout of an element that is still present."""
+        require(name in SETS, 'unknown set')
+        integer(ttl, 60, 21600)
+        return self._change(self._clear(address)
+                            + [f'add element bridge {TABLE} {name} {{ {address} timeout {ttl}s }}'])
+
+    def remove(self, address):
+        return self._change(self._clear(address))
+
+    @staticmethod
+    def _elements(rows, name):
         out = {}
-        for row in json.loads(result.stdout)['nftables']:
-            for elem in row.get('set', {}).get('elem', []):
+        for row in rows:
+            if row.get('set', {}).get('name') != name:
+                continue
+            for elem in row['set'].get('elem', []):
                 if isinstance(elem, dict) and isinstance(elem.get('elem'), dict):
                     value = elem['elem']
                     address, expires = value.get('val'), value.get('expires', value.get('timeout', 0))
@@ -659,16 +932,22 @@ class Kernel:
                         out[address] = expires
         return out
 
-    def counters(self):
-        result = self.nft('-j', 'list', 'counters', 'table', 'bridge', TABLE, check=False)
-        if result.returncode:
+    def elements(self, name):
+        """Address -> remaining seconds, from the kernel (restart recovery)."""
+        return self._elements(self.table() or [], name)
+
+    def state(self, protected, size):
+        """Counters, element counts and contract differences from one readback; None without a table."""
+        try:
+            rows = self.table()
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            rows = None
+        if rows is None:
             return None
-        out = {}
-        for row in json.loads(result.stdout)['nftables']:
-            counter = row.get('counter')
-            if isinstance(counter, dict) and counter.get('name') in SETS.values():
-                out[counter['name']] = counter.get('packets', 0)
-        return out
+        packets = {x['counter']['name']: x['counter'].get('packets', 0) for x in rows if 'counter' in x}
+        return {'problems': self.conforms(rows, protected, size),
+                'packets': {name: packets.get(counter, 0) for name, counter in SETS.items()},
+                'active': {name: sum(1 for left in self._elements(rows, name).values() if left > 0) for name in SETS}}
 
 
 def atomic(path, raw, mode=0o644):
@@ -697,25 +976,31 @@ def event(decision, config, kernel_status):
 
     The common fields (observed_unix, remote_ip, direction, category,
     evidence_kind, enforcement, ioc.matched_sources) follow the record shape the
-    sensor's Wazuh adapter already normalises for the IP and DNS channels."""
+    sensor's Wazuh adapter already normalises for the IP and DNS channels.
+    `enforcement` is `drop_syn` only when the kernel accepted the block element in
+    enforce mode; in every other case nothing is dropped."""
     ident = hashlib.sha256('|'.join((config['sensor_id'], decision['src_ip'],
                                      repr(decision['decided_unix']))).encode()).hexdigest()
     sources = decision['reputation']['sources']
+    dropped = config['mode'] == 'enforce' and decision['action'] == 'block' and kernel_status == 'added'
+    enforcement = 'drop_syn' if dropped else 'none'
     return {
         'schema': EVENT_SCHEMA, 'event_id': ident, 'component': 'cs-public0-scan',
-        'sensor_id': config['sensor_id'], 'mode': config['mode'], 'action': 'observe',
+        'sensor_id': config['sensor_id'], 'mode': config['mode'], 'action': decision['action'],
         'observed_unix': decision['decided_unix'], 'remote_ip': decision['src_ip'],
         'direction': 'ingress', 'direction_basis': 'EVE_FLOW_CLIENT_SYN', 'category': 'scan',
-        'evidence_kind': 'scan_decision', 'enforcement': 'none', 'connection_evidence': 'attempted',
-        'severity': 'medium' if decision['verdict'] == 'behavior_reputation' else 'low',
-        'ioc': {'matched_sources': [{'name': name} for name in sources], 'enforcement': 'none'},
-        'src_ip': decision['src_ip'], 'verdict': decision['verdict'], 'reputation': decision['reputation'],
+        'evidence_kind': 'scan_decision', 'enforcement': enforcement, 'connection_evidence': 'attempted',
+        'severity': 'medium' if decision['action'] == 'block' else 'low',
+        'ioc': {'matched_sources': [{'name': name} for name in sources], 'enforcement': enforcement},
+        'src_ip': decision['src_ip'], 'reasons': decision['reasons'], 'techniques': decision['techniques'],
+        'reputation': decision['reputation'],
         'window_seconds': config['window_seconds'], 'failed_pairs': decision['failed_pairs'],
         'ports': decision['ports'], 'targets': decision['targets'], 'handshakes': decision['handshakes'],
         'first_attempt': iso(decision['first_attempt_unix']), 'threshold_at': iso(decision['threshold_unix']),
-        'detection_seconds': decision['detection_seconds'], 'decided_at': iso(decision['decided_unix']),
+        'detection_seconds': decision['detection_seconds'], 'delay_seconds': decision['delay_seconds'],
+        'decided_at': iso(decision['decided_unix']),
         'ttl_seconds': decision['ttl_seconds'], 'repeat': decision['repeat'],
-        'expires_at': iso(decision['expires_unix']), 'sets': decision['sets'], 'kernel': kernel_status,
+        'expires_at': iso(decision['expires_unix']), 'kernel': kernel_status,
     }
 
 
@@ -761,42 +1046,61 @@ def save_history(path, history):
     atomic(path, raw.encode(), 0o600)
 
 
-def metrics_text(det, config, gaps, now, *, lines, last_event, kernel_counters, kernel_errors,
-                 set_full, active_sets, decisions_logged, started, eve_available=True, up=True):
-    out = ['# HELP cs_public0_scan_info Scan detector (ADR-067); action is always observe in v1.',
+def metrics_text(det, config, gaps, now, *, lines, last_event, kernel, kernel_errors, event_errors,
+                 set_full, decisions_logged, started, eve_available=True, eve_backlog=0, up=True):
+    """Textfile metrics; no label ever carries an address. `kernel` is Kernel.state() or None."""
+    out = ['# HELP cs_public0_scan_info Scan detector (ADR-067): mode and version.',
            '# TYPE cs_public0_scan_info gauge',
            'cs_public0_scan_info{mode="%s",version="%s"} 1' % (config['mode'], VERSION),
+           'cs_public0_scan_enforcing %d' % int(config['mode'] == 'enforce'),
            'cs_public0_scan_up %d' % int(up),
            'cs_public0_scan_eve_available %d' % int(eve_available),
            'cs_public0_scan_last_write_timestamp_seconds %.3f' % now,
            'cs_public0_scan_start_timestamp_seconds %.3f' % started,
            'cs_public0_scan_eve_last_flow_start_timestamp_seconds %.3f' % last_event,
+           'cs_public0_scan_eve_backlog_bytes %d' % eve_backlog,
            'cs_public0_scan_eve_lines_total %d' % lines]
     for reason in GAP_REASONS:
         out.append('cs_public0_scan_eve_gaps_total{reason="%s"} %d' % (reason, gaps[reason]))
     for kind in FLOW_CLASSES:
         out.append('cs_public0_scan_flows_total{class="%s"} %d' % (kind, det.flows[kind]))
-    for verdict in VERDICTS:
-        out.append('cs_public0_scan_decisions_total{verdict="%s"} %d' % (verdict, det.counts['decisions:' + verdict]))
+    for kind in TECHNIQUES:
+        out.append('cs_public0_scan_technique_alerts_total{kind="%s"} %d' % (kind, det.counts['technique:' + kind]))
+    for action in ACTIONS:
+        for status in REPUTATION:
+            if (action, status) != ('record', 'match'):  # a listed scanner is always a block
+                out.append('cs_public0_scan_decisions_total{action="%s",reputation="%s"} %d'
+                           % (action, status, det.counts['decisions:%s:%s' % (action, status)]))
+    for reason in REASONS:
+        out.append('cs_public0_scan_block_reasons_total{reason="%s"} %d' % (reason, det.counts['reason:' + reason]))
+    for status in REPUTATION:
+        out.append('cs_public0_scan_blocks_with_handshakes_total{reputation="%s"} %d'
+                   % (status, det.counts['handshake_blocks:' + status]))
     out.append('cs_public0_scan_decision_events_total %d' % decisions_logged)
     for key in ('whitelist_hits', 'rate_limited', 'source_evictions'):
         out.append('cs_public0_scan_%s_total %d' % (key, det.counts[key]))
     out.append('cs_public0_scan_set_full_total %d' % set_full)
     out.append('cs_public0_scan_kernel_errors_total %d' % kernel_errors)
+    out.append('cs_public0_scan_event_errors_total %d' % event_errors)
     out.append('cs_public0_scan_tracked_sources %d' % len(det.tracks))
     out.append('cs_public0_scan_tracked_pairs %d' % det.total_pairs)
-    for name in SETS:
-        out.append('cs_public0_scan_active_decisions{set="%s"} %d' % (name, active_sets.get(name, 0)))
-    if kernel_counters is not None:
-        for name, counter in SETS.items():
-            out.append('cs_public0_scan_observed_syn_packets_total{set="%s"} %d' % (name, kernel_counters.get(counter, 0)))
-    out.append('cs_public0_scan_kernel_table_present %d' % int(kernel_counters is not None))
+    out.append('cs_public0_scan_kernel_table_present %d' % int(kernel is not None))
+    # Exact rules, sets and protected networks of the configured mode.
+    out.append('cs_public0_scan_kernel_table_conforms %d' % int(kernel is not None and not kernel['problems']))
+    if kernel is not None:
+        for name in SETS:
+            out.append('cs_public0_scan_active_sources{set="%s"} %d' % (name, kernel['active'][name]))
+            # scan_block: dropped in enforce, would be dropped in observe.
+            out.append('cs_public0_scan_syn_packets_total{set="%s"} %d' % (name, kernel['packets'][name]))
     fresh = det.ioc is not None and det.ioc.fresh(now)
     out.append('cs_public0_scan_reputation_fresh %d' % int(fresh))
     out.append('cs_public0_scan_reputation_expires_timestamp_seconds %d' % (det.ioc.expires if det.ioc else 0))
-    total = sum(det.counts['decisions:' + v] for v in VERDICTS)
+    total = sum(v for k, v in det.counts.items() if k.startswith('decisions:'))
+    # First attempt -> threshold, and threshold -> decision (EVE writes a failed flow late).
     out.append('cs_public0_scan_detection_seconds_sum %.3f' % det.detection_sum)
     out.append('cs_public0_scan_detection_seconds_count %d' % total)
+    out.append('cs_public0_scan_decision_delay_seconds_sum %.3f' % det.delay_sum)
+    out.append('cs_public0_scan_decision_delay_seconds_count %d' % total)
     active, expired = det.whitelist_state(now)
     out.append('cs_public0_scan_whitelist_entries{state="active"} %d' % active)
     out.append('cs_public0_scan_whitelist_entries{state="expired"} %d' % expired)
@@ -806,7 +1110,7 @@ def metrics_text(det, config, gaps, now, *, lines, last_event, kernel_counters, 
 def load_ioc(path):
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
-    except FileNotFoundError:
+    except OSError:
         return None, None
     with os.fdopen(fd, 'rb') as f:
         info = os.fstat(f.fileno())
@@ -815,7 +1119,8 @@ def load_ioc(path):
         key = (info.st_ino, info.st_size, info.st_mtime_ns)
         try:
             return IOC(json.loads(f.read())), key
-        except (ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, zlib.error):
+            # Unreadable reputation means no reputation (reported as not fresh), never a crash.
             return None, key
 
 
@@ -823,7 +1128,8 @@ class Service:
     def __init__(self, config, *, kernel=None, clock=time.time):
         self.config = config
         self.clock = clock
-        self.kernel = kernel or Kernel(config['bridge'])
+        self.kernel = kernel or Kernel(config['bridge'], enforce=config['mode'] == 'enforce')
+        self.protected = network_list(config['protected_networks'], minimum=1, maximum=64, min_prefix=16)
         self.scope = Scope(config)
         self.det = Detector(config)
         self.gaps = collections.Counter()
@@ -832,6 +1138,7 @@ class Service:
         self.lines = 0
         self.last_event = 0.0
         self.kernel_errors = 0
+        self.event_errors = 0
         self.set_full = 0
         self.decisions_logged = 0
         self.ioc_key = None
@@ -839,67 +1146,82 @@ class Service:
         self.started = clock()
 
     def prepare(self):
-        protected = network_list(self.config['protected_networks'], minimum=1, maximum=64, min_prefix=16)
-        result = self.kernel.ensure(protected, self.config['set_size'])
+        result = self.kernel.ensure(self.protected, self.config['set_size'])
         now = self.clock()
-        for address, remaining in self.kernel.elements('scan_behavior').items():
-            if remaining > 0:
-                self.det.active[address] = now + remaining
-        self.det.history, _ = load_history(self.state_file, now, self.config['repeat_window_seconds'])
+        for name in SETS:
+            for address, remaining in self.kernel.elements(name).items():
+                if self.det.whitelisted(address, now) or Scope.inside(ipaddress.IPv4Address(address),
+                                                                      self.scope.excluded):
+                    # A new exception or own network takes effect at once, not after the TTL.
+                    require(self.kernel.remove(address), 'cannot release a whitelisted address')
+                elif name == 'scan_block' and remaining > 0:
+                    self.det.active[address] = now + remaining
+        self.det.history, _ = load_history(self.state_file, now,
+                                           self.det.history_seconds)
         return result
 
     def refresh_ioc(self):
         try:
             info = os.stat(self.config['ioc_file'])
             key = (info.st_ino, info.st_size, info.st_mtime_ns)
-        except FileNotFoundError:
+        except OSError:
             self.det.ioc, self.ioc_key = None, None
             return
         if key != self.ioc_key:
             self.det.ioc, self.ioc_key = load_ioc(self.config['ioc_file'])
 
     def apply(self, decision, now):
-        active = sum(1 for v in self.det.active.values() if v > now)
-        if active > self.config['set_size']:
-            # Fail open: no new elements, the decision is still reported.
+        src, block = decision['src_ip'], decision['action'] == 'block'
+        if block and sum(1 for v in self.det.active.values() if v > now) > self.config['set_size']:
+            # Fail open: no new element, the decision is still reported.
             self.set_full += 1
             status = 'set_full'
-        else:
+        elif self.kernel.set('scan_block' if block else 'scan_record', src, decision['ttl_seconds']):
             status = 'added'
-            for name in decision['sets']:
-                if not self.kernel.add(name, decision['src_ip'], decision['ttl_seconds']):
-                    self.kernel_errors += 1
-                    status = 'error'
-        append_event(self.config['decision_log'], event(decision, self.config, status))
-        self.decisions_logged += 1
-        save_history(self.state_file, self.det.history)
+        else:
+            self.kernel_errors += 1
+            status = 'error'
+        if block and status != 'added':
+            self.det.block_failed(now)
+        elif block and decision['handshakes'] and self.config['mode'] == 'enforce':
+            # Only a block that really drops can hurt a client.
+            self.det.counts['handshake_blocks:' + decision['reputation']['status']] += 1
+        try:
+            append_event(self.config['decision_log'], event(decision, self.config, status))
+            self.decisions_logged += 1
+            save_history(self.state_file, self.det.history)
+        except OSError:
+            # A full disk must not stop the detector; the counter raises the alert.
+            self.event_errors += 1
 
     def process(self, raw, now):
         self.lines += 1
-        parsed = classify(raw, self.scope)
-        if parsed is None:
-            return None
-        kind, src, dst, port, start = parsed
-        if start is not None:
-            self.last_event = max(self.last_event, start)
-        decision = self.det.observe(kind, src, dst, port, start, now)
+        decision = None
+        alert = classify_alert(raw, self.scope)
+        if alert is not None:
+            decision = self.det.observe_alert(*alert, now)
+        else:
+            parsed = classify(raw, self.scope)
+            if parsed is None:
+                return None
+            if parsed[4] is not None and parsed[4] <= now + MAX_CLOCK_SKEW:
+                self.last_event = max(self.last_event, parsed[4])
+            decision = self.det.observe(*parsed, now)
         if decision is not None:
             self.apply(decision, now)
         return decision
 
-    def active_sets(self, now):
-        behavior = sum(1 for v in self.det.active.values() if v > now)
-        return {'scan_behavior': behavior}
-
     def write_metrics(self, now, *, up=True):
-        counters = self.kernel.counters()
-        sets = {name: len([1 for r in self.kernel.elements(name).values() if r > 0]) for name in SETS} \
-            if counters is not None else self.active_sets(now)
-        atomic(self.config['metrics_file'],
-               metrics_text(self.det, self.config, self.gaps, now, lines=self.lines, last_event=self.last_event,
-                            kernel_counters=counters, kernel_errors=self.kernel_errors, set_full=self.set_full,
-                            active_sets=sets, decisions_logged=self.decisions_logged, started=self.started,
-                            eve_available=self.follower.f is not None, up=up))
+        text = metrics_text(self.det, self.config, self.gaps, now, lines=self.lines, last_event=self.last_event,
+                            kernel=self.kernel.state(self.protected, self.config['set_size']),
+                            kernel_errors=self.kernel_errors, event_errors=self.event_errors,
+                            set_full=self.set_full, decisions_logged=self.decisions_logged, started=self.started,
+                            eve_available=self.follower.available, eve_backlog=self.follower.backlog(), up=up)
+        try:
+            atomic(self.config['metrics_file'], text)
+        except OSError:
+            # A full disk must not stop the detector; stale metrics raise the alert.
+            self.event_errors += 1
 
     def run(self, *, iterations=None):
         last_sweep = last_metrics = last_ioc = 0.0
@@ -907,17 +1229,17 @@ class Service:
         while not self.stop and (iterations is None or loops < iterations):
             loops += 1
             now = self.clock()
-            if now - last_ioc >= IOC_CHECK_SECONDS:
+            if not 0 <= now - last_ioc < IOC_CHECK_SECONDS:  # also after the clock was set back
                 self.refresh_ioc()
                 last_ioc = now
             batch = self.follower.read()
             for raw in batch:
                 self.process(raw, self.clock())
             now = self.clock()
-            if now - last_sweep >= SWEEP_SECONDS:
+            if not 0 <= now - last_sweep < SWEEP_SECONDS:
                 self.det.sweep(now)
                 last_sweep = now
-            if now - last_metrics >= METRICS_SECONDS:
+            if not 0 <= now - last_metrics < METRICS_SECONDS:
                 self.write_metrics(now)
                 last_metrics = now
             if not batch and iterations is None:
@@ -942,17 +1264,19 @@ def replay(config, paths, *, ioc_path=None):
             for raw in f:
                 if len(raw) > MAX_RECORD:
                     continue
-                parsed = classify(raw, scope)
-                if parsed is None:
-                    continue
-                kind, src, dst, port, start = parsed
-                # Evidence clock: the decision time is the flow start of the crossing flow.
-                now = start if start is not None else det.clock
-                decision = det.observe(kind, src, dst, port, start, now)
+                # Evidence clock: the decision time is the time of the crossing record.
+                alert = classify_alert(raw, scope)
+                if alert is not None:
+                    decision = det.observe_alert(*alert, max(alert[2], det.clock))
+                else:
+                    parsed = classify(raw, scope)
+                    if parsed is None:
+                        continue
+                    decision = det.observe(*parsed, det.clock if parsed[4] is None else max(parsed[4], det.clock))
                 if decision:
                     decisions.append({k: decision[k] for k in (
-                        'src_ip', 'verdict', 'failed_pairs', 'ports', 'targets', 'handshakes',
-                        'detection_seconds', 'ttl_seconds', 'repeat')} | {
+                        'src_ip', 'action', 'reasons', 'techniques', 'reputation', 'failed_pairs', 'ports', 'targets',
+                        'handshakes', 'detection_seconds', 'ttl_seconds', 'repeat')} | {
                         'threshold_at': iso(decision['threshold_unix'])})
                 if det.clock - last_sweep >= SWEEP_SECONDS:
                     det.sweep(det.clock)
@@ -969,10 +1293,11 @@ def read_config(path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument('command', choices=('check', 'prepare', 'run', 'withdraw', 'replay'))
+    parser.add_argument('command', choices=('check', 'prepare', 'run', 'verify', 'unblock', 'withdraw', 'replay'))
     parser.add_argument('--config', required=True)
     parser.add_argument('--eve', action='append', default=[], help='replay: EVE file (plain or .gz)')
     parser.add_argument('--ioc', help='replay: IOC snapshot (ioc.json)')
+    parser.add_argument('--address', help='unblock: IPv4 address to release')
     args = parser.parse_args(argv)
     config = read_config(args.config)
     if args.command == 'check':
@@ -982,7 +1307,23 @@ def main(argv=None):
     if args.command == 'replay':
         print(json.dumps(replay(config, args.eve, ioc_path=args.ioc), sort_keys=True))
         return 0
-    kernel = Kernel(config['bridge'])
+    kernel = Kernel(config['bridge'], enforce=config['mode'] == 'enforce')
+    if args.command == 'verify':
+        rows = kernel.table()
+        protected = network_list(config['protected_networks'], minimum=1, maximum=64, min_prefix=16)
+        problems = ['missing'] if rows is None else kernel.conforms(rows, protected, config['set_size'])
+        print(json.dumps({'mode': config['mode'], 'problems': problems}))
+        return 1 if problems else 0
+    if args.command == 'unblock':
+        # The running detector still ignores the address until the old TTL ends, so the
+        # release holds for that time. A permanent exception belongs in the whitelist.
+        require(args.address, 'unblock requires --address')
+        rows = kernel.table()
+        require(rows is not None and [x['table'].get('comment') for x in rows if 'table' in x] == [OWNER],
+                'own scan table required')
+        require(kernel.remove(args.address), 'kernel refused the release')
+        print(json.dumps({'released': args.address}))
+        return 0
     if args.command == 'withdraw' or (args.command == 'prepare' and config['mode'] == 'off'):
         print(json.dumps({'table': kernel.withdraw()}))
         return 0

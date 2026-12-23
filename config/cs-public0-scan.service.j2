@@ -1,5 +1,5 @@
 [Unit]
-Description=cs-public0 inbound scan detector (ADR-067, observe only)
+Description=cs-public0 inbound scan detector (ADR-067)
 Documentation=https://github.com/wd-ppisz/cs-public0/blob/main/docs/scan-detector.md
 After=network-online.target
 Wants=network-online.target
@@ -7,10 +7,10 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory={{ cs_public0_scan_bundle }}
-# prepare creates or verifies the own nft table (counters only, no verdicts).
+# prepare creates or verifies the own nft table for the configured mode.
 ExecStartPre=/usr/bin/python3 -I -B {{ cs_public0_scan_bundle }}/scan_detector.py prepare --config {{ cs_public0_scan_config_file }}
 ExecStart=/usr/bin/python3 -I -B {{ cs_public0_scan_bundle }}/scan_detector.py run --config {{ cs_public0_scan_config_file }}
-# Stopping keeps the table: elements expire by their own TTL. Removal is the
+# Stopping keeps the table: running blocks expire by their own TTL. Removal is the
 # explicit `withdraw` command (playbook with cs_public0_scan_enable=false).
 Restart=on-failure
 RestartSec=10

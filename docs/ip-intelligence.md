@@ -49,13 +49,13 @@ No conntrack module or Suricata restart is introduced by this change.
 
 ### Scan detector (ADR-067)
 
-The separate scan detector may use any IOC list of this updater, IPInsights
-included, as a *necessary* condition next to observed scanning behaviour (many
-distinct failed target/port pairs from one source). A list entry alone never
-qualifies an address. Version 1 of the detector is observe-only: its own table
-`bridge cs_public0_scan` (priority -245, after this table) counts initial SYNs
-and has no verdicts. This contract and the `incoming` set are unchanged. See
-[scan-detector.md](scan-detector.md).
+The separate scan detector reads any IOC list of this updater, IPInsights
+included, as one of the conditions that turn observed scanning behaviour (many
+distinct failed target/port pairs from one source) into a temporary block. A list
+entry alone never qualifies an address. Its own table `bridge cs_public0_scan`
+(priority -245, after this table) drops only the initial inbound SYN of a blocked
+source, and only in `enforce` mode. This contract and the `incoming` set are
+unchanged. See [scan-detector.md](scan-detector.md).
 
 ## Retrieval and expiry
 
