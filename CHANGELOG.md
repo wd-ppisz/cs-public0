@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Detektor skanów przychodzących (ADR-067), wersja 2: liczy różne nieudane pary (cel, port)
+  od źródła w oknie czasu z EVE `flow` i rodzaje technik z EVE `alert`. Prosty, pierwszy skan
+  jest tylko zapisywany; blokadę powoduje lista IOC, powtórka, duża liczba par albo kilka
+  technik naraz. W trybie `enforce` własna tabela `bridge cs_public0_scan` (priorytet −245)
+  odrzuca początkowe SYN zablokowanego źródła, z TTL. Progi są parametrami konfiguracji.
+  Whitelista z datą ważności, limit decyzji, ograniczony stan, polecenia `verify` i `unblock`.
+  [Opis](docs/scan-detector.md).
 - Kandydat sondy flow (etap E0, nieaktywny domyślnie): obiekt eBPF TCX tylko do
   odczytu na tapach gości i uplinku, rekordy SYN z ISN do korelacji SNAT,
   detektory zachowania w trybie observe. [Opis](docs/flow-probe.md).

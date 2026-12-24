@@ -79,3 +79,54 @@ groups:
         annotations:
           summary: 'Required NFQUEUE receive buffer is not verified on {{ $labels.host }}'
           description: 'Verify current socket identity, effective SO_RCVBUF and engine acknowledgement. A configured number alone is insufficient.'
+      # Optional: cs_public0_scan_expected{job="node",instance="..."} 1 for every host that
+      # should run the scan detector. A detector that never published has no series to alert on.
+      - alert: CsPublic0ScanTelemetryMissing
+        expr: cs_public0_scan_expected == 1 unless on(job, instance) cs_public0_scan_up
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Scan detector telemetry is missing on {{ $labels.instance }}'
+          description: 'The expected scan detector has no metrics. Check the unit, the textfile path and the scrape.'
+      - alert: CsPublic0ScanDetectorDown
+        expr: cs_public0_scan_up == 0 or time() - cs_public0_scan_last_write_timestamp_seconds > 120
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Scan detector is not running on {{ $labels.instance }}'
+          description: 'The scan detector stopped or stopped publishing metrics. New scanners are not blocked; running blocks expire by their TTL.'
+      - alert: CsPublic0ScanInputOrTableMissing
+        expr: cs_public0_scan_eve_available == 0 or cs_public0_scan_kernel_table_conforms == 0 or (sum without (class) (increase(cs_public0_scan_flows_total[10m])) == 0 unless on(job, instance) (sum by (job, instance) (increase(cs_public0_nft_packets_total[10m])) == 0 and on(job, instance) max by (job, instance) (time() - cs_public0_last_publish_unix_seconds) < 60))
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Scan detector lost its EVE input or exact kernel table on {{ $labels.instance }}'
+          description: 'The EVE file is missing or gets no new flow records (fine only when fresh sensor metrics show no packets), or the table differs. Check the Suricata EVE path and that it writes the flow type and run scan_detector.py verify for the own bridge table cs_public0_scan.'
+      - alert: CsPublic0ScanSafetyFuse
+        expr: increase(cs_public0_scan_rate_limited_total[10m]) > 0 or increase(cs_public0_scan_set_full_total[10m]) > 0 or increase(cs_public0_scan_kernel_errors_total[10m]) > 0 or increase(cs_public0_scan_event_errors_total[10m]) > 0
+        for: 0s
+        labels: {severity: warning}
+        annotations:
+          summary: 'Scan detector safety fuse on {{ $labels.instance }}'
+          description: 'Decisions were rate limited, the set was full, or a kernel update or event write failed. A burst of decisions suggests spoofed sources, not scanners.'
+      - alert: CsPublic0ScanEvidenceLost
+        expr: increase(cs_public0_scan_eve_gaps_total{reason=~"backlog|oversize|missing"}[10m]) > 0 or increase(cs_public0_scan_source_evictions_total[10m]) > 0
+        for: 0s
+        labels: {severity: warning}
+        annotations:
+          summary: 'Scan detector lost evidence on {{ $labels.instance }}'
+          description: 'EVE records were skipped or sources were evicted from memory. A flood of flows is likely; some scanners may be missed.'
+      - alert: CsPublic0ScanReputationStale
+        expr: cs_public0_scan_reputation_fresh == 0
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: 'Scan detector has no fresh reputation on {{ $labels.instance }}'
+          description: 'Listed scanners are treated like unlisted ones: the first plain scan is only recorded. Check the IP updater.'
+      - alert: CsPublic0ScanBlockedClientWithHandshakes
+        expr: sum by (instance) (increase(cs_public0_scan_blocks_with_handshakes_total{reputation!="match"}[1h])) > 0
+        for: 0s
+        labels: {severity: warning}
+        annotations:
+          summary: 'Scan detector blocked an unlisted source that also had working connections on {{ $labels.instance }}'
+          description: 'Possible legitimate client. Read the decision event; release it with scan_detector.py unblock or a whitelist entry.'

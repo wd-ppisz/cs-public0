@@ -1,0 +1,367 @@
+---
+# Inbound scan detector (ADR-067) on one explicitly selected host.
+# Reads the sensor's EVE flows, keeps an own nft table with counters and timeout
+# sets and writes one event per decision. With mode=enforce the table drops the
+# initial inbound SYN of a blocked source; with mode=observe it has no verdict.
+# Disabled by default: cs_public0_scan_enable=true installs AND starts the unit; when the
+# acceptance fails, the unit is stopped and its table withdrawn (fail-open).
+# false only stops the unit and withdraws the own table, blocks included (rollback).
+# Version 1 refuses a version 2 table: withdraw with this playbook before a downgrade.
+- name: Install the scan detector on one explicit host
+  hosts: "{{ target | default('cs_public0_no_target') }}"
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  vars:
+    cs_public0_scan_enable: false
+    cs_public0_scan_bundle: /usr/local/libexec/cs-public0-scan-v2
+    cs_public0_scan_config_file: /etc/cs-public0/scan.json
+    cs_public0_scan_cpu_quota: 25%
+    cs_public0_scan_memory_max: 256M
+    cs_public0_scan_files:
+      - "{{ cs_public0_scan_bundle }}/scan_detector.py"
+      - "{{ cs_public0_scan_bundle }}/egress_model.py"
+      - "{{ cs_public0_scan_config_file }}"
+      - /etc/systemd/system/cs-public0-scan.service
+    # Removes only a table with our owner comment; needs neither sources nor installed code.
+    cs_public0_scan_withdraw_script: |
+      import json, subprocess
+      name = ('bridge', 'cs_public0_scan')
+      rows = json.loads(subprocess.check_output(['nft', '-j', 'list', 'tables']))['nftables']
+      if not any((x['table'].get('family'), x['table'].get('name')) == name for x in rows if 'table' in x):
+          print('absent')
+      else:
+          own = json.loads(subprocess.check_output(['nft', '-j', '--terse', 'list', 'table', *name]))['nftables']
+          owners = [x['table'].get('comment') for x in own if 'table' in x]
+          if owners not in (['cs-public0-scan-v2'], ['cs-public0-scan-v1-observe']):
+              raise SystemExit('cs_public0_scan exists with a foreign owner')
+          subprocess.check_call(['nft', 'delete', 'table', *name])
+          print('deleted')
+  tasks:
+    - name: Require one explicit target and exact reviewed source pins
+      ansible.builtin.assert:
+        that:
+          - not ansible_check_mode
+          - target == inventory_hostname
+          - ansible_play_hosts_all | length == 1
+          - cs_public0_scan_enable is boolean
+          - cs_public0_scan_bundle is match('^/usr/local/libexec/cs-public0-scan-v[0-9]+$')
+          - cs_public0_scan_configuration.schema == 'cs-public0-scan-v2'
+          - cs_public0_scan_configuration.mode in ['observe', 'enforce', 'off']
+          # An enabled unit in mode off would only exit: disable it instead.
+          - not cs_public0_scan_enable or cs_public0_scan_configuration.mode != 'off'
+          - cs_public0_scan_configuration.bridge == 'public0'
+          - cs_public0_scan_configuration.sensor_id == inventory_hostname.split('.')[0]
+          - cs_public0_scan_configuration.eve_file == '/var/log/wd-public0-inline/eve.json'
+          - cs_public0_scan_configuration.ioc_file == '/var/lib/cs-public0-ip-intelligence/ioc.json'
+          - cs_public0_scan_configuration.state_directory == '/var/lib/cs-public0-scan'
+          - cs_public0_scan_configuration.decision_log == '/var/lib/cs-public0-scan/events.jsonl'
+          - cs_public0_scan_configuration.metrics_file is match('^/var/lib/[a-zA-Z0-9_/-]+/cs_public0_scan[.]prom$')
+
+    # The rollback comes first: it must work without the sources of the installed release.
+    - name: Look for an installed unit
+      ansible.builtin.stat:
+        path: /etc/systemd/system/cs-public0-scan.service
+      register: cs_public0_scan_unit
+      when: not cs_public0_scan_enable
+
+    - name: Stop and disable the unit (rollback)
+      ansible.builtin.systemd_service:
+        name: cs-public0-scan.service
+        enabled: false
+        state: stopped
+      when: not cs_public0_scan_enable and cs_public0_scan_unit.stat.exists
+
+    - name: Withdraw the own table (rollback)
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, -I, -B, -c, "{{ cs_public0_scan_withdraw_script }}"]
+      register: cs_public0_scan_withdraw
+      changed_when: "'deleted' in cs_public0_scan_withdraw.stdout"
+      when: not cs_public0_scan_enable
+
+    # Without the detector its last metrics would only look like a failure.
+    - name: Remove the metrics of a disabled detector (rollback)
+      ansible.builtin.file:
+        path: "{{ cs_public0_scan_configuration.metrics_file }}"
+        state: absent
+      when: not cs_public0_scan_enable
+
+    - name: Finish the rollback
+      ansible.builtin.meta: end_play
+      when: not cs_public0_scan_enable
+
+    - name: Require exact reviewed source pins
+      ansible.builtin.assert:
+        that:
+          - cs_public0_scan_source is defined
+          # scan_detector imports the shared IOC reader from egress_model.
+          - cs_public0_scan_pins.keys() | list | sort == ['egress_model.py', 'scan_detector.py']
+          - cs_public0_scan_pins.values() | select('match', '^[a-f0-9]{64}$') | list | length == 2
+
+    - name: Check exact local sources against the accepted pins
+      ansible.builtin.stat:
+        path: "{{ cs_public0_scan_source }}/{{ item.key }}"
+        checksum_algorithm: sha256
+      delegate_to: localhost
+      become: false
+      loop: "{{ cs_public0_scan_pins | dict2items }}"
+      register: cs_public0_scan_sources
+
+    - name: Require regular source files matching accepted pins
+      ansible.builtin.assert:
+        that:
+          - item.stat.isreg | default(false)
+          - not (item.stat.islnk | default(false))
+          - item.stat.checksum == item.item.value
+      loop: "{{ cs_public0_scan_sources.results }}"
+      loop_control:
+        label: "{{ item.item.key }}"
+
+    - name: Refuse hosts without bridge nf_tables, foreign tables and foreign bundle files
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - -B
+          - -c
+          - |
+            import json, pathlib, subprocess, sys
+            p = json.load(sys.stdin)
+            if subprocess.run(['nft', '--check', 'add', 'table', 'bridge', 'cs_public0_scan_probe'],
+                              capture_output=True).returncode:
+                raise SystemExit('nf_tables bridge family is required')
+            rows = json.loads(subprocess.check_output(['nft', '-j', 'list', 'tables']))['nftables']
+            if any(x.get('table', {}).get('family') == 'bridge' and x['table'].get('name') == 'cs_public0_scan'
+                   for x in rows):
+                own = json.loads(subprocess.check_output(['nft', '-j', '--terse', 'list', 'table', 'bridge',
+                                                          'cs_public0_scan']))['nftables']
+                owners = [x['table'].get('comment') for x in own if 'table' in x]
+                if owners not in (['cs-public0-scan-v2'], ['cs-public0-scan-v1-observe']):
+                    raise SystemExit('cs_public0_scan exists with a foreign owner')
+            if not pathlib.Path(p['eve']).is_file():
+                raise SystemExit('the sensor EVE file is missing')
+            bundle = pathlib.Path(p['bundle'])
+            if bundle.exists() and {x.name for x in bundle.iterdir()} - set(p['pins']):
+                raise SystemExit('foreign files in the scan bundle')
+        stdin: "{{ {'bundle': cs_public0_scan_bundle, 'pins': cs_public0_scan_pins, 'eve': cs_public0_scan_configuration.eve_file} | to_json }}"
+      changed_when: false
+
+    - name: Create dedicated directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop:
+        - {path: "{{ cs_public0_scan_bundle }}", mode: '0755'}
+        - {path: /etc/cs-public0, mode: '0755'}
+        - {path: "{{ cs_public0_scan_configuration.state_directory }}", mode: '0700'}
+
+    - name: Install exact pinned runtime files
+      ansible.builtin.copy:
+        src: "{{ cs_public0_scan_source }}/{{ item.key }}"
+        dest: "{{ cs_public0_scan_bundle }}/{{ item.key }}"
+        owner: root
+        group: root
+        mode: '0644'
+      loop: "{{ cs_public0_scan_pins | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    # copy's own `checksum` is SHA-1; the pins are SHA-256, so verify them on the host.
+    - name: Read installed file digests
+      ansible.builtin.stat:
+        path: "{{ cs_public0_scan_bundle }}/{{ item.key }}"
+        checksum_algorithm: sha256
+      loop: "{{ cs_public0_scan_pins | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+      register: cs_public0_scan_installed
+
+    - name: Require installed files to match the pins
+      ansible.builtin.assert:
+        that:
+          - item.stat.isreg | default(false)
+          - item.stat.checksum == item.item.value
+      loop: "{{ cs_public0_scan_installed.results }}"
+      loop_control:
+        label: "{{ item.item.key }}"
+
+    - name: Stage the candidate configuration
+      ansible.builtin.copy:
+        content: "{{ cs_public0_scan_configuration | to_nice_json }}\n"
+        dest: "{{ cs_public0_scan_config_file }}.candidate"
+        owner: root
+        group: root
+        mode: '0600'
+      changed_when: false
+
+    - name: Validate the candidate with the installed code (contract, whitelist, mode)
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, -I, -B, "{{ cs_public0_scan_bundle }}/scan_detector.py", check,
+               --config, "{{ cs_public0_scan_config_file }}.candidate"]
+      changed_when: false
+
+    - name: Install the validated configuration
+      ansible.builtin.copy:
+        src: "{{ cs_public0_scan_config_file }}.candidate"
+        dest: "{{ cs_public0_scan_config_file }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: '0600'
+
+    - name: Remove the staged candidate
+      ansible.builtin.file:
+        path: "{{ cs_public0_scan_config_file }}.candidate"
+        state: absent
+      changed_when: false
+
+    - name: Install the systemd unit
+      ansible.builtin.template:
+        src: ../config/cs-public0-scan.service.j2
+        dest: /etc/systemd/system/cs-public0-scan.service
+        owner: root
+        group: root
+        mode: '0644'
+
+    # One task decides about the restart. A handler would be lost when a run fails between a
+    # changed file and its flush; the next run would accept a process with the old code.
+    - name: Compare the running detector with its installed files
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - -B
+          - -c
+          - |
+            import json, pathlib, sys
+            p = json.load(sys.stdin)
+            newest = max(pathlib.Path(x).stat().st_mtime for x in p['files'])
+            try:
+                text = pathlib.Path(p['metrics']).read_text(encoding='utf-8')
+            except OSError:
+                text = ''
+            started = [float(l.rsplit(' ', 1)[1]) for l in text.splitlines()
+                       if l.startswith('cs_public0_scan_start_timestamp_seconds ')]
+            print('current' if started and started[0] >= newest else 'stale')
+        stdin: "{{ {'files': cs_public0_scan_files, 'metrics': cs_public0_scan_configuration.metrics_file} | to_json }}"
+      register: cs_public0_scan_process
+      changed_when: false
+
+    - name: Activate and accept the detector, or withdraw it
+      block:
+        - name: Run the unit with the installed files
+          ansible.builtin.systemd_service:
+            name: cs-public0-scan.service
+            daemon_reload: true
+            enabled: true
+            state: "{{ 'restarted' if 'stale' in cs_public0_scan_process.stdout else 'started' }}"
+
+        - name: Require positive evidence from the enabled detector
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/python3
+              - -I
+              - -B
+              - -c
+              - |
+                import datetime, json, pathlib, subprocess, sys, time
+                p = json.load(sys.stdin)
+                tool = ['/usr/bin/python3', '-I', '-B', p['bundle'] + '/scan_detector.py']
+                enforcing = '1' if p['mode'] == 'enforce' else '0'
+                newest = max(pathlib.Path(x).stat().st_mtime for x in p['files'])
+                begin = time.time()
+                want = {'up': '1', 'eve_available': '1', 'kernel_table_present': '1', 'kernel_table_conforms': '1',
+                        'enforcing': enforcing}
+                eve = pathlib.Path(p['eve'])
+
+                def position():
+                    try:
+                        s = eve.stat()
+                    except OSError:
+                        return None, 0
+                    return (s.st_dev, s.st_ino), s.st_size
+
+                def idle(start):
+                    # A bridge without any workload forwards nothing. The sensor proves it: its last
+                    # `stats` record before this window and all later ones show the same packet count.
+                    if start[0] is None or position()[0] != start[0] or position()[1] - start[1] > 32 << 20:
+                        return False
+                    seen, at_byte = [], max(0, start[1] - (1 << 20))
+                    with eve.open('rb') as f:
+                        f.seek(at_byte)
+                        for line in f:
+                            before, at_byte = at_byte < start[1], at_byte + len(line)
+                            try:
+                                d = json.loads(line)
+                                if d.get('event_type') == 'flow' and not before:
+                                    return False
+                                if d.get('event_type') == 'stats':
+                                    at = datetime.datetime.strptime(d['timestamp'], '%Y-%m-%dT%H:%M:%S.%f%z')
+                                    if before:
+                                        seen.clear()  # keep only the last one as the baseline
+                                    seen.append((at.timestamp(), int(d['stats']['decoder']['pkts'])))
+                            except (ValueError, KeyError, TypeError, AttributeError):
+                                continue  # the first or the last line may be cut
+                    return (len(seen) > 1 and seen[0][0] <= begin and len({n for _, n in seen}) == 1
+                            and seen[-1][0] - seen[0][0] >= 30 and abs(time.time() - seen[-1][0]) <= 35)
+
+                start = position()
+                deadline = begin + 75
+                while True:
+                    late = time.time() >= deadline
+                    active = subprocess.run(['systemctl', 'is-active', '--quiet', 'cs-public0-scan.service']).returncode == 0
+                    try:
+                        text = pathlib.Path(p['metrics']).read_text(encoding='utf-8')
+                    except OSError:
+                        text = ''
+                    vals = dict(l.rsplit(' ', 1) for l in text.splitlines() if l and not l.startswith('#') and ' ' in l)
+                    num = lambda k: float(vals.get('cs_public0_scan_' + k, 0))
+                    # Alerts and statistics alone prove nothing: without `flow` records it stays blind.
+                    flows = sum(float(v) for k, v in vals.items() if k.startswith('cs_public0_scan_flows_total'))
+                    # Fresh metrics of a process started after the last file change, which reads EVE.
+                    if (active and all(vals.get('cs_public0_scan_' + k) == v for k, v in want.items())
+                            and num('last_write_timestamp_seconds') >= begin
+                            and num('start_timestamp_seconds') >= newest
+                            and (flows > 0 or late and num('eve_lines_total') > 0 and idle(start))):
+                        # Independent readback: exact rules for the mode (enforce = one drop, observe = none).
+                        subprocess.run(tool + ['verify', '--config', p['config']], check=True)
+                        print(json.dumps({'idle_bridge': flows == 0, **{
+                            k: v for k, v in vals.items() if k.startswith('cs_public0_scan_flows_total')}}))
+                        break
+                    if late:
+                        raise SystemExit('no fresh metrics with the requested mode, new EVE flow records (or proof of an '
+                                         'idle bridge) and an exact kernel table within 75 s')
+                    time.sleep(3)
+            stdin: >-
+              {{ {'metrics': cs_public0_scan_configuration.metrics_file, 'mode': cs_public0_scan_configuration.mode,
+                  'bundle': cs_public0_scan_bundle, 'config': cs_public0_scan_config_file,
+                  'eve': cs_public0_scan_configuration.eve_file, 'files': cs_public0_scan_files} | to_json }}
+          changed_when: false
+      rescue:
+        - name: Stop the detector that was not accepted
+          ansible.builtin.systemd_service:
+            name: cs-public0-scan.service
+            enabled: false
+            state: stopped
+
+        - name: Withdraw the table of the detector that was not accepted
+          ansible.builtin.command:
+            argv: [/usr/bin/python3, -I, -B, -c, "{{ cs_public0_scan_withdraw_script }}"]
+          register: cs_public0_scan_withdraw
+          changed_when: "'deleted' in cs_public0_scan_withdraw.stdout"
+
+        - name: Remove the metrics of the withdrawn detector
+          ansible.builtin.file:
+            path: "{{ cs_public0_scan_configuration.metrics_file }}"
+            state: absent
+
+        - name: Report the failed acceptance
+          ansible.builtin.fail:
+            msg: >-
+              The detector was not accepted. It is stopped, disabled and its table is withdrawn:
+              {{ cs_public0_scan_withdraw.stdout }}. Cause: {{ ansible_failed_result.msg | default('') }}
+              {{ ansible_failed_result.stderr | default('') }}
