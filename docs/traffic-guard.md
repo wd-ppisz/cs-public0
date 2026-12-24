@@ -1,0 +1,108 @@
+# Limity ruchu na atakowany adres (ADR-054)
+
+Osobna warstwa nftables, która liczy ruch przychodzący IPv4 na każdy chroniony adres
+i ogranicza go, gdy przekroczy próg. Ma dwa cele:
+
+- zalew jednego adresu nie zapełnia kolejki wspólnej inspekcji i nie odbiera jej pozostałym
+  maszynom na hoście,
+- operator widzi, który adres jest atakowany i jakim rodzajem ruchu.
+
+Status: domyślnie wyłączona. Zaczynaj od `observe` i włącz `enforce` dopiero po kalibracji
+progów na własnym ruchu.
+
+## Czego nie robi
+
+- Nie pomoże, gdy atak zapełni łącze. Taki ruch może zatrzymać tylko operator łącza.
+- Przy zalewie z fałszywych adresów część nowych połączeń do atakowanego adresu też przepada.
+- Nie rozpoznaje ataków na aplikację. Połączenia HTTP poniżej progu przechodzą.
+- Nie banuje źródeł i nie ogranicza pakietów TCP trwających połączeń. Zalew pakietami ACK
+  widać w liczniku `class="all"`, ale nie jest ograniczany.
+- Nie obejmuje IPv6.
+
+## Jak działa
+
+Tabela `bridge cs_public0_guard` ma jeden łańcuch `forward` o priorytecie −242: po tabelach,
+które odrzucają znane adresy (−250) i skany (−245), a przed kolejką Suricaty (−240). Dzięki
+temu pakiety już odrzucone nie zużywają limitu atakowanego adresu.
+
+| Limit | Liczone pakiety | Klucz |
+|---|---|---|
+| `tcp_source` | początkowe SYN | źródło + adres docelowy, sprawdzany jako pierwszy |
+| `tcp_new` | początkowe SYN | adres docelowy |
+| `udp`, `icmp` | niefragmentowane pakiety protokołu | adres docelowy |
+| `fragment` | fragmenty IPv4 dowolnego protokołu | adres docelowy |
+
+Każdy limit to kubełek żetonów w jądrze: `rate` na sekundę i zapas `burst`. Limit ustawiony
+na `null` jest tylko mierzony. W `enforce` jądro odrzuca wyłącznie nadwyżkę, w `observe`
+reguły są te same, ale nic nie odrzucają.
+
+Stan jest ograniczony: na adres docelowy rozmiarem sieci chronionych (najwyżej 4096 adresów),
+na źródło rozmiarem `source_set_size` i czasem 10 s. Gdy zalew z fałszywych adresów zapełni
+zbiór źródeł, nadal działa limit adresu docelowego.
+
+Usługa `cs-public0-guard.service` niczego nie blokuje. Czyta liczniki, zapisuje metryki
+i zdarzenia oraz co minutę sprawdza, czy nikt nie zmienił tabeli. Po jej zatrzymaniu limity
+w jądrze działają dalej.
+
+## Konfiguracja
+
+```json
+{
+  "schema": "cs-public0-guard-v1",
+  "mode": "observe",
+  "bridge": "public0",
+  "sensor_id": "kvm-example",
+  "protected_networks": ["203.0.113.0/24"],
+  "state_directory": "/var/lib/cs-public0-guard",
+  "metrics_file": "/var/lib/node_exporter/cs_public0_guard.prom",
+  "event_log": "/var/lib/cs-public0-guard/events.jsonl",
+  "sample_seconds": 2,
+  "quiet_seconds": 60,
+  "source_set_size": 65536,
+  "limits": {
+    "tcp_source": {"rate": 300, "burst": 300},
+    "tcp_new": {"rate": 1000, "burst": 2000},
+    "udp": null,
+    "icmp": null,
+    "fragment": null
+  }
+}
+```
+
+Progi są przykładem, nie zaleceniem. `burst` musi wynosić co najmniej tyle co `rate`.
+Zmiana trybu, progu lub sieci podmienia całą tabelę jedną transakcją i zeruje jej liczniki.
+
+## Metryki i zdarzenia
+
+Metryki `cs_public0_guard_*` mają etykietę `dst` z własnym adresem chronionym. Adresów źródeł
+nie zawierają. Najważniejsze: `peak_packets_per_second{class,dst}` (szczyt z ostatniej minuty,
+podstawa do ustalania progów), `excess_packets_total{limit,dst}`,
+`last_excess_timestamp_seconds{limit,dst}` (do alertu), `bytes_total{class="all",dst}`,
+`kernel_table_conforms` i `last_sample_timestamp_seconds` (do alertu o awarii).
+
+Każde przekroczenie to dwa zdarzenia w `events.jsonl`: `start` i `end`. Zdarzenie `start`
+dla nowych połączeń TCP podaje liczbę źródeł i do 10 przykładowych adresów. Przy zalewie
+adresy mogą być sfałszowane.
+
+Liczniki obejmują pakiety przechodzące przez most. Ramka do nieznanego adresu MAC jest
+powielana na wszystkie porty i liczy się tyle razy, ile kopii powstało.
+
+## Instalacja i wycofanie
+
+`ansible/guard.yml` działa na jednym jawnie podanym hoście i przyjmuje tylko plik zgodny
+z przypiętym SHA-256. Nieudany odbiór sam zatrzymuje usługę i usuwa tabelę.
+
+- Wycofanie: `cs_public0_guard_enable=false` zatrzymuje usługę i usuwa własną tabelę razem
+  z limitami. Innych tabel nie dotyka.
+- Ręcznie na hoście: `traffic_guard.py withdraw --config /etc/cs-public0/guard.json` po
+  zatrzymaniu usługi.
+- Kontrola: `traffic_guard.py verify --config …` porównuje tabelę z konfiguracją.
+
+## Testy
+
+- `tests/test_traffic_guard.py`: kontrakt konfiguracji, reguły, epizody, metryki.
+- `tests/integration/guard.py` (root, pusty netns): prawdziwe jądro i cztery hosty z TCP.
+  Podczas zalewu sąsiedni adres i trwające połączenie działają, limity przepuszczają tyle, ile
+  powinny, pełny zbiór źródeł nie zatrzymuje ruchu, a wycofanie usuwa całą warstwę. To test
+  działania, nie wydajności. Na sensorze uruchamiaj wyłącznie przez
+  `systemd-run --wait --pipe --property=PrivateNetwork=yes python3 -B tests/integration/guard.py`.

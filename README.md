@@ -43,6 +43,7 @@ funkcje mają osobne konfiguracje, piny i odbiór na każdym hoście:
 |---|---|
 | Kwalifikacja ALERT → DROP z CISA KEV/FIRST EPSS, replay i profilem technologicznym | [Automatyczna polityka exploitów](docs/automatic-exploit-policy.md) |
 | Feed IP, blokada wyłącznie początkowego SYN ingress, inwentarz i daty aktualizacji | [IP intelligence](docs/ip-intelligence.md) |
+| Limity ruchu na atakowany adres (ADR-054), domyślnie wyłączone | [Limity ruchu](docs/traffic-guard.md) |
 | Obserwacja egress, kierunek przepływu i IPInsights wyłącznie jako reputacja ingress | [Egress security](docs/egress-security.md) |
 | Pasywne zapytania DNS, dokładne dopasowanie ThreatFox i dowody oryginałów EVE | [DNS IOC](docs/dns-ioc.md) |
 
