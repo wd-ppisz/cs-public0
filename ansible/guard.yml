@@ -1,0 +1,299 @@
+---
+# Per-destination traffic guard (ADR-054) on one explicitly selected host.
+# Keeps an own nft table with counters and rate limits per protected address and a small
+# service that writes metrics and events. mode=observe never drops; mode=enforce drops only
+# the packets above a limit.
+# Disabled by default: cs_public0_guard_enable=true installs AND starts the unit; when the
+# acceptance fails, the unit is stopped and its table withdrawn (fail-open).
+# false only stops the unit and withdraws the own table, limits included (rollback).
+- name: Install the traffic guard on one explicit host
+  hosts: "{{ target | default('cs_public0_no_target') }}"
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  vars:
+    cs_public0_guard_enable: false
+    cs_public0_guard_bundle: /usr/local/libexec/cs-public0-guard-v1
+    cs_public0_guard_config_file: /etc/cs-public0/guard.json
+    cs_public0_guard_cpu_quota: 25%
+    cs_public0_guard_memory_max: 256M
+    cs_public0_guard_files:
+      - "{{ cs_public0_guard_bundle }}/traffic_guard.py"
+      - "{{ cs_public0_guard_config_file }}"
+      - /etc/systemd/system/cs-public0-guard.service
+    # Removes only a table with our owner comment; needs neither sources nor installed code.
+    cs_public0_guard_withdraw_script: |
+      import json, subprocess
+      name = ('bridge', 'cs_public0_guard')
+      rows = json.loads(subprocess.check_output(['nft', '-j', 'list', 'tables']))['nftables']
+      if not any((x['table'].get('family'), x['table'].get('name')) == name for x in rows if 'table' in x):
+          print('absent')
+      else:
+          own = json.loads(subprocess.check_output(['nft', '-j', '--terse', 'list', 'table', *name]))['nftables']
+          if [x['table'].get('comment') for x in own if 'table' in x] != ['cs-public0-guard-v1']:
+              raise SystemExit('cs_public0_guard exists with a foreign owner')
+          subprocess.check_call(['nft', 'delete', 'table', *name])
+          print('deleted')
+  tasks:
+    - name: Require one explicit target and an exact scope
+      ansible.builtin.assert:
+        that:
+          - not ansible_check_mode
+          - target == inventory_hostname
+          - ansible_play_hosts_all | length == 1
+          - cs_public0_guard_enable is boolean
+          - cs_public0_guard_bundle is match('^/usr/local/libexec/cs-public0-guard-v[0-9]+$')
+          - cs_public0_guard_configuration.schema == 'cs-public0-guard-v1'
+          - cs_public0_guard_configuration.mode in ['observe', 'enforce']
+          - cs_public0_guard_configuration.bridge == 'public0'
+          - cs_public0_guard_configuration.sensor_id == inventory_hostname.split('.')[0]
+          - cs_public0_guard_configuration.state_directory == '/var/lib/cs-public0-guard'
+          - cs_public0_guard_configuration.event_log == '/var/lib/cs-public0-guard/events.jsonl'
+          - cs_public0_guard_configuration.metrics_file is match('^/var/lib/[a-zA-Z0-9_/-]+/cs_public0_guard[.]prom$')
+
+    # The rollback comes first: it must work without the sources of the installed release.
+    - name: Look for an installed unit
+      ansible.builtin.stat:
+        path: /etc/systemd/system/cs-public0-guard.service
+      register: cs_public0_guard_unit
+      when: not cs_public0_guard_enable
+
+    - name: Stop and disable the unit (rollback)
+      ansible.builtin.systemd_service:
+        name: cs-public0-guard.service
+        enabled: false
+        state: stopped
+      when: not cs_public0_guard_enable and cs_public0_guard_unit.stat.exists
+
+    - name: Withdraw the own table (rollback)
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, -I, -B, -c, "{{ cs_public0_guard_withdraw_script }}"]
+      register: cs_public0_guard_withdraw
+      changed_when: "'deleted' in cs_public0_guard_withdraw.stdout"
+      when: not cs_public0_guard_enable
+
+    - name: Remove the metrics of a disabled guard (rollback)
+      ansible.builtin.file:
+        path: "{{ cs_public0_guard_configuration.metrics_file }}"
+        state: absent
+      when: not cs_public0_guard_enable
+
+    - name: Finish the rollback
+      ansible.builtin.meta: end_play
+      when: not cs_public0_guard_enable
+
+    - name: Read the local source digest
+      ansible.builtin.stat:
+        path: "{{ cs_public0_guard_source }}/traffic_guard.py"
+        checksum_algorithm: sha256
+      delegate_to: localhost
+      become: false
+      register: cs_public0_guard_local
+
+    - name: Require the exact reviewed source
+      ansible.builtin.assert:
+        that:
+          - cs_public0_guard_pins.keys() | list == ['traffic_guard.py']
+          - cs_public0_guard_pins['traffic_guard.py'] is match('^[a-f0-9]{64}$')
+          - cs_public0_guard_local.stat.isreg | default(false)
+          - cs_public0_guard_local.stat.checksum == cs_public0_guard_pins['traffic_guard.py']
+
+    - name: Refuse hosts without bridge nf_tables, a foreign table and foreign bundle files
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - -B
+          - -c
+          - |
+            import json, pathlib, subprocess, sys
+            if subprocess.run(['nft', '--check', 'add', 'table', 'bridge', 'cs_public0_guard_probe'],
+                              capture_output=True).returncode:
+                raise SystemExit('nf_tables bridge family is required')
+            rows = json.loads(subprocess.check_output(['nft', '-j', 'list', 'tables']))['nftables']
+            if any(x.get('table', {}).get('family') == 'bridge' and x['table'].get('name') == 'cs_public0_guard'
+                   for x in rows):
+                own = json.loads(subprocess.check_output(['nft', '-j', '--terse', 'list', 'table', 'bridge',
+                                                          'cs_public0_guard']))['nftables']
+                if [x['table'].get('comment') for x in own if 'table' in x] != ['cs-public0-guard-v1']:
+                    raise SystemExit('cs_public0_guard exists with a foreign owner')
+            bundle = pathlib.Path(sys.argv[1])
+            if bundle.exists() and {x.name for x in bundle.iterdir()} - {'traffic_guard.py'}:
+                raise SystemExit('foreign files in the guard bundle')
+          - "{{ cs_public0_guard_bundle }}"
+      changed_when: false
+
+    - name: Create dedicated directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop:
+        - {path: "{{ cs_public0_guard_bundle }}", mode: '0755'}
+        - {path: /etc/cs-public0, mode: '0755'}
+        - {path: "{{ cs_public0_guard_configuration.state_directory }}", mode: '0700'}
+
+    - name: Install the pinned runtime file
+      ansible.builtin.copy:
+        src: "{{ cs_public0_guard_source }}/traffic_guard.py"
+        dest: "{{ cs_public0_guard_bundle }}/traffic_guard.py"
+        owner: root
+        group: root
+        mode: '0644'
+
+    # copy's own `checksum` is SHA-1; the pin is SHA-256, so verify it on the host.
+    - name: Read the installed file digest
+      ansible.builtin.stat:
+        path: "{{ cs_public0_guard_bundle }}/traffic_guard.py"
+        checksum_algorithm: sha256
+      register: cs_public0_guard_installed
+
+    - name: Require the installed file to match the pin
+      ansible.builtin.assert:
+        that: cs_public0_guard_installed.stat.checksum == cs_public0_guard_pins['traffic_guard.py']
+
+    - name: Stage the candidate configuration
+      ansible.builtin.copy:
+        content: "{{ cs_public0_guard_configuration | to_nice_json }}\n"
+        dest: "{{ cs_public0_guard_config_file }}.candidate"
+        owner: root
+        group: root
+        mode: '0600'
+      changed_when: false
+
+    - name: Validate the candidate with the installed code
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, -I, -B, "{{ cs_public0_guard_bundle }}/traffic_guard.py", check,
+               --config, "{{ cs_public0_guard_config_file }}.candidate"]
+      changed_when: false
+
+    - name: Install the validated configuration
+      ansible.builtin.copy:
+        src: "{{ cs_public0_guard_config_file }}.candidate"
+        dest: "{{ cs_public0_guard_config_file }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: '0600'
+
+    - name: Remove the staged candidate
+      ansible.builtin.file:
+        path: "{{ cs_public0_guard_config_file }}.candidate"
+        state: absent
+      changed_when: false
+
+    - name: Install the systemd unit
+      ansible.builtin.template:
+        src: ../config/cs-public0-guard.service.j2
+        dest: /etc/systemd/system/cs-public0-guard.service
+        owner: root
+        group: root
+        mode: '0644'
+
+    # One task decides about the restart. A handler would be lost when a run fails between a
+    # changed file and its flush; the next run would accept a process with the old code.
+    - name: Compare the running guard with its installed files
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - -B
+          - -c
+          - |
+            import json, pathlib, sys
+            p = json.load(sys.stdin)
+            newest = max(pathlib.Path(x).stat().st_mtime for x in p['files'])
+            try:
+                text = pathlib.Path(p['metrics']).read_text(encoding='utf-8')
+            except OSError:
+                text = ''
+            started = [float(l.rsplit(' ', 1)[1]) for l in text.splitlines()
+                       if l.startswith('cs_public0_guard_start_timestamp_seconds ')]
+            print('current' if started and started[0] >= newest else 'stale')
+        stdin: "{{ {'files': cs_public0_guard_files, 'metrics': cs_public0_guard_configuration.metrics_file} | to_json }}"
+      register: cs_public0_guard_process
+      changed_when: false
+
+    - name: Activate and accept the guard, or withdraw it
+      block:
+        - name: Run the unit with the installed files
+          ansible.builtin.systemd_service:
+            name: cs-public0-guard.service
+            daemon_reload: true
+            enabled: true
+            state: "{{ 'restarted' if 'stale' in cs_public0_guard_process.stdout else 'started' }}"
+
+        - name: Require positive evidence from the enabled guard
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/python3
+              - -I
+              - -B
+              - -c
+              - |
+                import json, pathlib, subprocess, sys, time
+                p = json.load(sys.stdin)
+                newest = max(pathlib.Path(x).stat().st_mtime for x in p['files'])
+                begin = time.time()
+                # No condition on kernel_errors_total: it counts since the start of the process,
+                # and one old failed read must not withdraw a guard that works.
+                want = {'up': '1', 'kernel_table_conforms': '1',
+                        'enforcing': '1' if p['mode'] == 'enforce' else '0'}
+                while True:
+                    active = subprocess.run(['systemctl', 'is-active', '--quiet', 'cs-public0-guard.service']).returncode == 0
+                    try:
+                        text = pathlib.Path(p['metrics']).read_text(encoding='utf-8')
+                    except OSError:
+                        text = ''
+                    vals = dict(l.rsplit(' ', 1) for l in text.splitlines() if l and not l.startswith('#') and ' ' in l)
+                    num = lambda k: float(vals.get('cs_public0_guard_' + k, 0))
+                    # Two reads of the kernel by a process started after the last file change.
+                    if (active and all(vals.get('cs_public0_guard_' + k) == v for k, v in want.items())
+                            and num('start_timestamp_seconds') >= newest
+                            and num('last_sample_timestamp_seconds') >= max(begin, num('start_timestamp_seconds') + 5)):
+                        subprocess.run(['/usr/bin/python3', '-I', '-B', p['bundle'] + '/traffic_guard.py', 'verify',
+                                        '--config', p['config']], check=True)
+                        # An idle bridge shows no address: the operator has to know which case it is.
+                        print(json.dumps({'addresses_seen': sum(k.startswith('cs_public0_guard_packets_total{class="all"')
+                                                                for k in vals)}))
+                        break
+                    if time.time() >= begin + 60:
+                        raise SystemExit('no fresh metrics with the requested mode and an exact kernel table within 60 s')
+                    time.sleep(2)
+            stdin: >-
+              {{ {'metrics': cs_public0_guard_configuration.metrics_file, 'mode': cs_public0_guard_configuration.mode,
+                  'bundle': cs_public0_guard_bundle, 'config': cs_public0_guard_config_file,
+                  'files': cs_public0_guard_files} | to_json }}
+          register: cs_public0_guard_accepted
+          changed_when: false
+
+        - name: Show the accepted state
+          ansible.builtin.debug:
+            msg: "{{ cs_public0_guard_accepted.stdout_lines }}"
+      rescue:
+        - name: Stop the guard that was not accepted
+          ansible.builtin.systemd_service:
+            name: cs-public0-guard.service
+            enabled: false
+            state: stopped
+
+        - name: Withdraw the table of the guard that was not accepted
+          ansible.builtin.command:
+            argv: [/usr/bin/python3, -I, -B, -c, "{{ cs_public0_guard_withdraw_script }}"]
+          register: cs_public0_guard_withdraw
+          changed_when: "'deleted' in cs_public0_guard_withdraw.stdout"
+
+        - name: Remove the metrics of the withdrawn guard
+          ansible.builtin.file:
+            path: "{{ cs_public0_guard_configuration.metrics_file }}"
+            state: absent
+
+        - name: Report the failed acceptance
+          ansible.builtin.fail:
+            msg: >-
+              The guard was not accepted. It is stopped, disabled and its table is withdrawn:
+              {{ cs_public0_guard_withdraw.stdout }}. Cause: {{ ansible_failed_result.msg | default('') }}
+              {{ ansible_failed_result.stderr | default('') }}

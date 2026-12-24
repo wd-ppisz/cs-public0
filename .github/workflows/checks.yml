@@ -20,6 +20,7 @@ jobs:
           ansible-playbook -i ../examples/apache-cloudstack-kvm/inventory.ini site.yml --syntax-check
           ansible-playbook -i ../examples/apache-cloudstack-kvm/inventory.ini rule-controller.yml --syntax-check
           ansible-playbook -i ../examples/apache-cloudstack-kvm/inventory.ini scan.yml --syntax-check
+          ansible-playbook -i ../examples/apache-cloudstack-kvm/inventory.ini guard.yml --syntax-check
       - name: Dependency audit
         run: |
           pip install pip-audit
@@ -125,6 +126,16 @@ jobs:
           result=$?
           if [ "$result" -eq 77 ]; then
             echo '::error::Scan detector prerequisites unavailable; table smoke was not validated.'
+            exit 1
+          fi
+          exit "$result"
+      - name: Traffic guard with real TCP hosts in empty network namespaces
+        run: |
+          set +e
+          sudo unshare --net python3 -B tests/integration/guard.py
+          result=$?
+          if [ "$result" -eq 77 ]; then
+            echo '::error::Traffic guard prerequisites unavailable; the lab was not validated.'
             exit 1
           fi
           exit "$result"

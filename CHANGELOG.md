@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Limity ruchu na atakowany adres (ADR-054), domyślnie wyłączone: własna tabela
+  `bridge cs_public0_guard` (priorytet −242) liczy ruch przychodzący na każdy chroniony adres
+  i ogranicza nowe połączenia TCP, UDP, ICMP i fragmenty. Tryb `observe` tylko liczy, `enforce`
+  odrzuca wyłącznie nadwyżkę. Metryki, zdarzenia, instalator z odbiorem i wycofaniem.
+  [Opis](docs/traffic-guard.md).
 - Detektor skanów przychodzących (ADR-067), wersja 2: liczy różne nieudane pary (cel, port)
   od źródła w oknie czasu z EVE `flow` i rodzaje technik z EVE `alert`. Prosty, pierwszy skan
   jest tylko zapisywany; blokadę powoduje lista IOC, powtórka, duża liczba par albo kilka
