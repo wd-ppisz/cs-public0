@@ -115,19 +115,25 @@ def ruleset(config):
               f'flags dynamic,timeout; timeout {SOURCE_TIMEOUT}s; }}',
               f'  set offenders {{ type ipv4_addr . ipv4_addr; size {OFFENDER_SIZE}; flags dynamic,timeout; '
               f'timeout {OFFENDER_TIMEOUT}s; }}']
+    # A set that cannot take another element ends its rule: the verdict stands on its own, so
+    # evidence that no longer fits never turns a limit off.
+    for limit in limits:
+        lines += [f'  chain excess_of_{limit} {{', f'    counter name excess_{limit}',
+                  f'    add @over_{limit} {{ ip daddr counter }}']
+        if limit == 'tcp_source':
+            lines.append('    update @offenders { ip saddr . ip daddr }')
+        # accept ends only this chain: later tables still see the packet. In observe it keeps
+        # the order of enforce, where a dropped packet never reaches the next limit.
+        lines += [f'    {verdict}', '  }']
     for name in CLASSES[1:]:
         lines += [f'  chain class_{name} {{', f'    add @seen_{name} {{ ip daddr counter }}']
         for limit in (x for x in LIMITS if LIMITS[x] == name and x in limits):
             bucket = f'limit rate over {limits[limit]["rate"]}/second burst {limits[limit]["burst"]} packets'
             if limit == 'tcp_source':
                 match = f'update @limit_tcp_source {{ ip saddr . ip daddr {bucket} }}'
-                extra = 'update @offenders { ip saddr . ip daddr } '
             else:
-                match, extra = f'add @limit_{limit} {{ ip daddr {bucket} }}', ''
-            # accept ends only this chain: later tables still see the packet. In observe it
-            # keeps the order of enforce, where a dropped packet never reaches the next limit.
-            lines.append(f'    {match} counter name excess_{limit} add @over_{limit} {{ ip daddr counter }} '
-                         f'{extra}{verdict}')
+                match = f'add @limit_{limit} {{ ip daddr {bucket} }}'
+            lines.append(f'    {match} goto excess_of_{limit}')
         lines.append('  }')
     networks = ', '.join(str(x) for x in config['protected_networks'])
     lines += [f'  chain {CHAIN} {{', f'    type filter hook forward priority {PRIORITY}; policy accept;',
@@ -228,6 +234,8 @@ class Kernel:
 
     def sources(self, limit, dst):
         """Who sends the excess: only sources over their own limit, or all recent ones."""
+        if not self.config['limits']['tcp_source']:
+            return {}  # without the limit per source nobody records sources
         found = sorted({s for s, d in self.pairs('offenders' if limit == 'tcp_source' else 'limit_tcp_source')
                         if d == dst})
         return {'sources': len(found), 'examples': found[:MAX_EXAMPLES]}
@@ -261,15 +269,20 @@ def append_event(path, row):
 
 
 class Meter:
-    """Turns cumulative kernel counters into rates, peaks and excess episodes."""
+    """Turns cumulative kernel counters into rates, peaks and excess episodes.
+
+    `now` is the wall clock and only labels events and metrics; `tick` is monotonic and
+    measures every interval, so a corrected clock does not change rates or episodes.
+    """
 
     def __init__(self, quiet):
         self.quiet = quiet
-        self.at = None
+        self.at = self.tick = None
         self.seen = {}
         self.over = {}
         self.peaks = {}
         self.last_excess = {}
+        self.last_tick = {}
         self.active = {}
         self.episodes = dict.fromkeys(LIMITS, 0)
 
@@ -277,18 +290,18 @@ class Meter:
     def delta(new, old):
         return new - old if new >= old else new  # a replaced table starts from zero
 
-    def sample(self, seen, over, now):
+    def sample(self, seen, over, now, tick):
         """Returns [(kind, limit, address, episode)] for episodes that start or end."""
         # The first sample is only a baseline: older packets have no known time.
-        first, elapsed = self.at is None, 0 if self.at is None else now - self.at
+        first, elapsed = self.tick is None, 0 if self.tick is None else tick - self.tick
         changes = []
         if not first and elapsed > 0:
             for name, rows in seen.items():
                 before = self.seen.get(name, {})
                 for dst, (packets, _) in rows.items():
                     rate = self.delta(packets, before.get(dst, (0, 0))[0]) / elapsed
-                    history = [x for x in self.peaks.get((name, dst), ()) if x[0] > now - PEAK_WINDOW and x[1] > rate]
-                    self.peaks[(name, dst)] = history + [(now, rate)]
+                    history = [x for x in self.peaks.get((name, dst), ()) if x[0] > tick - PEAK_WINDOW and x[1] > rate]
+                    self.peaks[(name, dst)] = history + [(tick, rate)]
             for limit, rows in over.items():
                 before = self.over.get(limit, {})
                 for dst, (packets, _) in rows.items():
@@ -296,7 +309,7 @@ class Meter:
                     if not extra:
                         continue
                     key = (limit, dst)
-                    self.last_excess[key] = now
+                    self.last_excess[key], self.last_tick[key] = now, tick
                     rate = self.peaks[(LIMITS[limit], dst)][-1][1] if (LIMITS[limit], dst) in self.peaks else 0
                     if key not in self.active:
                         self.active[key] = {'started': now, 'excess': 0, 'peak': 0}
@@ -304,13 +317,16 @@ class Meter:
                         changes.append(('start', limit, dst, self.active[key]))
                     self.active[key]['excess'] += extra
                     self.active[key]['peak'] = max(self.active[key]['peak'], round(rate))
-        for key in [k for k in self.active if now - self.last_excess[k] >= self.quiet]:
-            changes.append(('end', *key, {**self.active.pop(key), 'ended': self.last_excess[key]}))
-        self.at, self.seen, self.over = now, seen, over
+        for key in [k for k in self.active if tick - self.last_tick[k] >= self.quiet]:
+            changes.append(self.end(key))
+        self.at, self.tick, self.seen, self.over = now, tick, seen, over
         return changes
 
+    def end(self, key):
+        return ('end', *key, {**self.active.pop(key), 'ended': self.last_excess[key]})
+
     def peak(self, name, dst):
-        rows = [r for t, r in self.peaks.get((name, dst), ()) if t > self.at - PEAK_WINDOW]
+        rows = [r for t, r in self.peaks.get((name, dst), ()) if t > self.tick - PEAK_WINDOW]
         return max(rows, default=0)
 
 
@@ -356,17 +372,17 @@ def metrics_text(service, now, *, up=True):
 
 
 class Service:
-    def __init__(self, config, *, kernel=None, clock=time.time):
+    def __init__(self, config, *, kernel=None, clock=time.time, tick=time.monotonic):
         self.config = config
         self.kernel = kernel or Kernel(config)
-        self.clock = clock
+        self.clock, self.tick = clock, tick
         self.meter = Meter(config['quiet_seconds'])
         self.started = clock()
         self.conforms = False
         self.kernel_errors = self.event_errors = 0
         self.totals = {}
         self.over = {}
-        self.sources_at = 0
+        self.sources_at = None
         self.stopping = False
 
     def read(self):
@@ -379,7 +395,7 @@ class Service:
         self.totals = totals
         return seen, dict(self.over)
 
-    def report(self, change, now):
+    def report(self, change, now, tick, *, interrupted=False):
         kind, limit, dst, episode = change
         row = {'schema': EVENT_SCHEMA, 'event': kind, 'sensor_id': self.config['sensor_id'],
                'mode': self.config['mode'], 'limit': limit, 'class': LIMITS[limit], 'dst_ip': dst,
@@ -387,8 +403,10 @@ class Service:
                'excess_packets': episode['excess'], 'started': iso(episode['started']), 'observed': iso(now)}
         if kind == 'end':
             row['ended'] = iso(episode['ended'])
-        elif LIMITS[limit] == 'tcp_new' and now - self.sources_at >= SOURCES_SECONDS:
-            self.sources_at = now
+            if interrupted:
+                row['interrupted'] = True  # the service stopped; the excess may go on
+        elif LIMITS[limit] == 'tcp_new' and (self.sources_at is None or tick - self.sources_at >= SOURCES_SECONDS):
+            self.sources_at = tick
             try:
                 row.update(self.kernel.sources(limit, dst))
             except (ValueError, KeyError, OSError, subprocess.TimeoutExpired):
@@ -411,9 +429,14 @@ class Service:
         except (ValueError, KeyError, OSError, subprocess.TimeoutExpired):
             self.kernel_errors += 1
             return
-        now = self.clock()
-        for change in self.meter.sample(seen, over, now):
-            self.report(change, now)
+        now, tick = self.clock(), self.tick()
+        for change in self.meter.sample(seen, over, now, tick):
+            self.report(change, now, tick)
+
+    def stop(self):
+        for key in list(self.meter.active):
+            self.report(self.meter.end(key), self.clock(), self.tick(), interrupted=True)
+        self.write(up=False)
 
     def write(self, *, up=True):
         atomic(self.config['metrics_file'], metrics_text(self, self.clock(), up=up).encode())
@@ -434,7 +457,7 @@ class Service:
                 if iterations <= 0:
                     break
             time.sleep(max(0.05, self.config['sample_seconds'] - (time.monotonic() - begin)))
-        self.write(up=False)
+        self.stop()
 
 
 def read_config(path):

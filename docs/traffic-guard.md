@@ -38,7 +38,13 @@ reguły są te same, ale nic nie odrzucają.
 
 Stan jest ograniczony: na adres docelowy rozmiarem sieci chronionych (najwyżej 4096 adresów),
 na źródło rozmiarem `source_set_size` i czasem 10 s. Gdy zalew z fałszywych adresów zapełni
-zbiór źródeł, nadal działa limit adresu docelowego.
+zbiór źródeł, nadal działa limit adresu docelowego. Pełny zbiór dowodów (`offenders`) nie
+wyłącza limitu: brakuje wtedy tylko adresów w zdarzeniu.
+
+Pełny zbiór źródeł spowalnia każdy odczyt liczników, bo `nft` 1.0.9 przegląda przy tym całą
+tabelę. Limity w jądrze działają bez zmian. Pomiar przy limicie usługi 25% rdzenia:
+1,2 s na odczyt przy 16 384 źródłach i 6,5 s przy 65 536. Większy zbiór ma sens tylko z większym
+`CPUQuota`.
 
 Usługa `cs-public0-guard.service` niczego nie blokuje. Czyta liczniki, zapisuje metryki
 i zdarzenia oraz co minutę sprawdza, czy nikt nie zmienił tabeli. Po jej zatrzymaniu limity
@@ -58,7 +64,7 @@ w jądrze działają dalej.
   "event_log": "/var/lib/cs-public0-guard/events.jsonl",
   "sample_seconds": 2,
   "quiet_seconds": 60,
-  "source_set_size": 65536,
+  "source_set_size": 16384,
   "limits": {
     "tcp_source": {"rate": 300, "burst": 300},
     "tcp_new": {"rate": 1000, "burst": 2000},
@@ -82,7 +88,9 @@ podstawa do ustalania progów), `excess_packets_total{limit,dst}`,
 
 Każde przekroczenie to dwa zdarzenia w `events.jsonl`: `start` i `end`. Zdarzenie `start`
 dla nowych połączeń TCP podaje liczbę źródeł i do 10 przykładowych adresów. Przy zalewie
-adresy mogą być sfałszowane.
+adresy mogą być sfałszowane. Bez limitu `tcp_source` zdarzenie nie zawiera źródeł, bo nikt ich
+nie zapisuje. Zatrzymanie usługi kończy trwające przekroczenia zdarzeniem `end` z polem
+`interrupted`; po awarii procesu zdarzenia `end` nie ma.
 
 Liczniki obejmują pakiety przechodzące przez most. Ramka do nieznanego adresu MAC jest
 powielana na wszystkie porty i liczy się tyle razy, ile kopii powstało.
@@ -90,7 +98,9 @@ powielana na wszystkie porty i liczy się tyle razy, ile kopii powstało.
 ## Instalacja i wycofanie
 
 `ansible/guard.yml` działa na jednym jawnie podanym hoście i przyjmuje tylko plik zgodny
-z przypiętym SHA-256. Nieudany odbiór sam zatrzymuje usługę i usuwa tabelę.
+z przypiętym SHA-256. Nieudany odbiór sam zatrzymuje usługę i usuwa tabelę. Gdy przerwie się sam
+playbook (np. zerwane połączenie), usługa i tabela zostają: w `enforce` uruchom go wtedy ponownie
+albo wycofaj.
 
 - Wycofanie: `cs_public0_guard_enable=false` zatrzymuje usługę i usuwa własną tabelę razem
   z limitami. Innych tabel nie dotyka.
@@ -103,6 +113,6 @@ z przypiętym SHA-256. Nieudany odbiór sam zatrzymuje usługę i usuwa tabelę.
 - `tests/test_traffic_guard.py`: kontrakt konfiguracji, reguły, epizody, metryki.
 - `tests/integration/guard.py` (root, pusty netns): prawdziwe jądro i cztery hosty z TCP.
   Podczas zalewu sąsiedni adres i trwające połączenie działają, limity przepuszczają tyle, ile
-  powinny, pełny zbiór źródeł nie zatrzymuje ruchu, a wycofanie usuwa całą warstwę. To test
+  powinny, pełne zbiory źródeł nie zatrzymują ruchu ani nie wyłączają limitów, a wycofanie usuwa całą warstwę. To test
   działania, nie wydajności. Na sensorze uruchamiaj wyłącznie przez
   `systemd-run --wait --pipe --property=PrivateNetwork=yes python3 -B tests/integration/guard.py`.

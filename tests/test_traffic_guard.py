@@ -10,6 +10,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'runtime'))
 import traffic_guard as tg  # noqa: E402
 
 A, B = '203.0.113.10', '203.0.113.11'
+WALL = 1700000000
 
 
 def raw(**changes):
@@ -48,9 +49,11 @@ class RulesetTest(unittest.TestCase):
 
     def test_enforce_drops_only_applied_limits_source_first(self):
         rules = tg.ruleset(tg.load_config(raw(mode='enforce')))
-        dropping = [x for x in rules.splitlines() if x.endswith(' drop')]
-        self.assertEqual(['tcp_source' in dropping[0], 'tcp_new' in dropping[1], len(dropping)], [True, True, 2])
-        self.assertIn('limit rate over 1000/second burst 2000 packets', dropping[1])
+        limited = [x for x in rules.splitlines() if ' goto excess_of_' in x]
+        self.assertEqual(['tcp_source' in limited[0], 'tcp_new' in limited[1], len(limited)], [True, True, 2])
+        self.assertIn('limit rate over 1000/second burst 2000 packets', limited[1])
+        # The verdict is a rule of its own: a full evidence set must not prevent it.
+        self.assertEqual([x for x in rules.splitlines() if 'drop' in x], ['    drop'] * 2)
         self.assertIn('size 256;', rules)
 
     def test_measured_only_limits_have_no_bucket(self):
@@ -100,6 +103,10 @@ class KernelTest(unittest.TestCase):
         self.assertFalse(tg.Kernel({**self.config, 'mode': 'enforce'}, nft).conforms())
         self.assertEqual([kernel.withdraw(), kernel.withdraw()], ['deleted', 'absent'])
 
+    def test_sources_are_unknown_without_the_limit_per_source(self):
+        limits = {**self.config['limits'], 'tcp_source': None}
+        self.assertEqual(tg.Kernel({**self.config, 'limits': limits}, FakeNft()).sources('tcp_new', A), {})
+
     def test_foreign_table_is_never_touched(self):
         nft = FakeNft('someone-else')
         kernel = tg.Kernel(self.config, nft)
@@ -116,28 +123,37 @@ class MeterTest(unittest.TestCase):
 
     def test_first_sample_is_a_baseline(self):
         meter = tg.Meter(60)
-        self.assertEqual(meter.sample(self.seen(5000), {'tcp_new': {A: (900, 1)}}, 100), [])
+        self.assertEqual(meter.sample(self.seen(5000), {'tcp_new': {A: (900, 1)}}, WALL + 100, 100), [])
         self.assertEqual((meter.last_excess, meter.peak('tcp_new', A)), ({}, 0))
 
     def test_episode_starts_accumulates_and_ends_after_quiet(self):
         meter = tg.Meter(60)
-        meter.sample(self.seen(0), {'tcp_new': {}}, 100)
-        change = meter.sample(self.seen(4000), {'tcp_new': {A: (500, 1)}}, 102)
+        meter.sample(self.seen(0), {'tcp_new': {}}, WALL + 100, 100)
+        change = meter.sample(self.seen(4000), {'tcp_new': {A: (500, 1)}}, WALL + 102, 102)
         self.assertEqual([x[:3] for x in change], [('start', 'tcp_new', A)])
-        self.assertEqual(meter.sample(self.seen(12000), {'tcp_new': {A: (6500, 1)}}, 104), [])
-        self.assertEqual(meter.sample(self.seen(12000), {'tcp_new': {A: (6500, 1)}}, 163), [])
-        (kind, _, _, episode), = meter.sample(self.seen(12000), {'tcp_new': {A: (6500, 1)}}, 164)
-        self.assertEqual((kind, episode), ('end', {'started': 102, 'excess': 6500, 'peak': 4000, 'ended': 104}))
+        self.assertEqual(meter.sample(self.seen(12000), {'tcp_new': {A: (6500, 1)}}, WALL + 104, 104), [])
+        self.assertEqual(meter.sample(self.seen(12000), {'tcp_new': {A: (6500, 1)}}, WALL + 163, 163), [])
+        (kind, _, _, episode), = meter.sample(self.seen(12000), {'tcp_new': {A: (6500, 1)}}, WALL + 164, 164)
+        self.assertEqual((kind, episode), ('end', {'started': WALL + 102, 'excess': 6500, 'peak': 4000,
+                                           'ended': WALL + 104}))
         self.assertEqual(meter.episodes['tcp_new'], 1)
+
+    def test_a_corrected_clock_changes_no_rate_and_no_episode(self):
+        for jump in (3600, -3600):
+            meter = tg.Meter(60)
+            meter.sample(self.seen(0), {'tcp_new': {}}, WALL, 100)
+            meter.sample(self.seen(4000), {'tcp_new': {A: (500, 1)}}, WALL + 2, 102)
+            change = meter.sample(self.seen(8000), {'tcp_new': {A: (900, 1)}}, WALL + jump, 104)
+            self.assertEqual((change, meter.active[('tcp_new', A)]['excess'], meter.peak('tcp_new', A)), ([], 900, 2000))
 
     def test_peak_is_kept_for_a_minute_and_a_reset_is_not_negative(self):
         meter = tg.Meter(60)
         for now, packets in ((0, 0), (2, 2000), (4, 2010), (6, 10)):
-            meter.sample(self.seen(packets), {}, now)
+            meter.sample(self.seen(packets), {}, WALL + now, now)
         self.assertEqual(meter.peak('tcp_new', A), 1000)
-        meter.sample(self.seen(10), {}, 61.9)
+        meter.sample(self.seen(10), {}, WALL + 61.9, 61.9)
         self.assertEqual(meter.peak('tcp_new', A), 1000)
-        meter.sample(self.seen(10), {}, 62.1)
+        meter.sample(self.seen(10), {}, WALL + 62.1, 62.1)
         self.assertLess(meter.peak('tcp_new', A), 6)
 
 
@@ -170,7 +186,8 @@ class ServiceTest(unittest.TestCase):
         self.config = {**tg.load_config(raw()), 'metrics_file': str(root / 'g.prom'), 'event_log': str(root / 'e.jsonl')}
         self.now = 1000.0
         self.kernel = FakeKernel()
-        self.service = tg.Service(self.config, kernel=self.kernel, clock=lambda: self.now)
+        self.service = tg.Service(self.config, kernel=self.kernel, clock=lambda: WALL + self.now,
+                                  tick=lambda: self.now)
 
     def events(self):
         path = pathlib.Path(self.config['event_log'])
@@ -194,17 +211,25 @@ class ServiceTest(unittest.TestCase):
         start, end = self.events()
         self.assertEqual((start['event'], start['limit'], start['dst_ip'], start['excess_packets'], start['peak_pps'],
                           start['sources'], start['mode']), ('start', 'tcp_new', A, 2000, 3000, 2, 'observe'))
-        self.assertEqual((end['event'], end['ended']), ('end', '1970-01-01T00:16:44Z'))
+        self.assertEqual((end['event'], end['ended']), ('end', tg.iso(WALL + 1004)))
         text = pathlib.Path(self.config['metrics_file']).read_text()
         for line in (f'cs_public0_guard_excess_packets_total{{limit="tcp_new",dst="{A}"}} 2000',
                      f'cs_public0_guard_excess_packets_total{{limit="tcp_new",dst="{B}"}} 0',
-                     f'cs_public0_guard_last_excess_timestamp_seconds{{limit="tcp_new",dst="{A}"}} 1004.0',
+                     f'cs_public0_guard_last_excess_timestamp_seconds{{limit="tcp_new",dst="{A}"}} {WALL + 1004}.0',
                      f'cs_public0_guard_peak_packets_per_second{{class="tcp_new",dst="{A}"}} 3000.0',
                      'cs_public0_guard_limit_packets_per_second{limit="tcp_source"} 300',
                      'cs_public0_guard_enforcing 0', 'cs_public0_guard_kernel_table_conforms 1'):
             self.assertIn(line + '\n', text)
         self.assertNotIn('198.51.100.', text)
         self.assertNotIn('limit="udp"', text)
+
+    def test_stopping_closes_the_episode_as_interrupted(self):
+        self.service.step()
+        self.kernel.data['over_tcp_new'][A] = (5, 300)
+        self.now += 2
+        self.service.step()
+        self.service.stop()
+        self.assertEqual([(x['event'], x.get('interrupted')) for x in self.events()], [('start', None), ('end', True)])
 
     def test_failed_read_keeps_running_and_leaves_the_sample_old(self):
         self.service.step()
@@ -214,7 +239,7 @@ class ServiceTest(unittest.TestCase):
         self.service.write()
         text = pathlib.Path(self.config['metrics_file']).read_text()
         self.assertIn('cs_public0_guard_kernel_errors_total 1\n', text)
-        self.assertIn('cs_public0_guard_last_sample_timestamp_seconds 1000.0\n', text)
+        self.assertIn(f'cs_public0_guard_last_sample_timestamp_seconds {WALL + 1000}.0\n', text)
 
     def test_unwritable_event_log_is_counted(self):
         self.service.config = {**self.config, 'event_log': self.tmp.name + '/missing/e.jsonl'}

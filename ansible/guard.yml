@@ -238,7 +238,9 @@
                 p = json.load(sys.stdin)
                 newest = max(pathlib.Path(x).stat().st_mtime for x in p['files'])
                 begin = time.time()
-                want = {'up': '1', 'kernel_table_conforms': '1', 'kernel_errors_total': '0',
+                # No condition on kernel_errors_total: it counts since the start of the process,
+                # and one old failed read must not withdraw a guard that works.
+                want = {'up': '1', 'kernel_table_conforms': '1',
                         'enforcing': '1' if p['mode'] == 'enforce' else '0'}
                 while True:
                     active = subprocess.run(['systemctl', 'is-active', '--quiet', 'cs-public0-guard.service']).returncode == 0

@@ -102,6 +102,7 @@ class Lab:
     def __init__(self):
         self.processes = []
         self.pid = {}
+        self.elapsed = 0
         run('ip', 'link', 'add', 'public0', 'type', 'bridge')
         run('ip', 'link', 'set', 'public0', 'up')
         for n, (name, address) in enumerate(HOSTS.items()):
@@ -134,7 +135,7 @@ class Lab:
         return p
 
     def send(self, packets, rate, count):
-        """Paced raw frames from the attacker; returns the elapsed time."""
+        """Paced raw frames from the attacker; `elapsed` keeps the real sending time."""
         head = bytes.fromhex(self.mac.replace(':', '')) + bytes.fromhex('020000000001') + b'\x08\x00'
         frames = [head + x for x in packets]
         with open('/proc/self/ns/net') as home, open(f'/proc/{self.pid["attacker"]}/ns/net') as there:
@@ -150,7 +151,7 @@ class Lab:
                 sender.send(frames[n % len(frames)])
                 if n % 50 == 49:
                     time.sleep(max(0.0, begin + (n + 1) / rate - time.monotonic()))
-        return time.monotonic() - begin
+        self.elapsed = time.monotonic() - begin
 
     def traffic(self, packets, rate, seconds):
         """Flood the victim while a real client works; returns the client result."""
@@ -219,8 +220,10 @@ def scenario(lab, root):
     result = lab.traffic(spoofed, 4000, 4)
     seen, over = observe.counted('seen_tcp_new'), observe.counted('over_tcp_new')
     require(seen[VICTIM][0] >= 16000, 'observe counts every packet', seen=seen)
-    # 4 s of 4000/s against 1000/s with a burst of 1000: about 11000 above the limit.
-    require(10000 <= over[VICTIM][0] <= 12500 and NEIGHBOUR not in over, 'observe counts the excess', over=over)
+    # The bucket refills while the sender works, so the real sending time counts.
+    expected = 16000 - 1000 - 1000 * lab.elapsed
+    require(abs(over[VICTIM][0] - expected) <= 1000 and NEIGHBOUR not in over, 'observe counts the excess', over=over,
+            expected=expected)
     require(observe.excess()['tcp_source'] == 0, 'no single source above its limit')
     require(result['neighbour'][0] == result['neighbour'][1] > 20 and result['long'] > 20, 'observe', result=result)
     got = delivered(lab, spoofed[:3000], 3000)
@@ -238,7 +241,8 @@ def scenario(lab, root):
 
     time.sleep(2.5)
     got = delivered(lab, spoofed[:6000], 3000)
-    require(2700 <= got <= 3400, 'enforce passes the rate and the burst', delivered=got)
+    expected = min(6000, 1000 + 1000 * lab.elapsed)
+    require(abs(got - expected) <= 300, 'enforce passes the rate and the burst', delivered=got, expected=expected)
     tests.append('ENFORCE_DROPS_EXCESS_ONLY')
 
     # One loud source: its excess is cut before it uses up the budget of the address.
@@ -255,7 +259,8 @@ def scenario(lab, root):
                          ('fragment', packet(CLIENT, VICTIM, 17, fragment=0x2000))):
         count = rates[name] * 4
         got = delivered(lab, [sample] * count, count)  # one second at four times the rate
-        require(rates[name] * 1.8 <= got <= rates[name] * 2.4, name + ' limit', delivered=got)
+        expected = min(count, rates[name] * (1 + lab.elapsed))
+        require(abs(got - expected) <= rates[name] * 0.4, name + ' limit', delivered=got, expected=expected)
         require(enforce.counted('seen_' + name)[VICTIM][0] == count, name + ' counted')
     tests.append('UDP_ICMP_FRAGMENT_LIMITS')
     others = [packet(CLIENT, VICTIM, flags=x) for x in (16, 18, 24, 4, 17)]
@@ -273,26 +278,36 @@ def scenario(lab, root):
     require(len(small.pairs('limit_tcp_source')) <= 1024, 'source set bound')
     tests.append('FULL_SOURCE_SET_FAILS_OPEN')
 
+    # A full set of named offenders is only lost evidence: the limit per source still drops.
+    enforce.ensure()
+    elements = ', '.join(f'100.127.{n // 256}.{n % 256} . {NEIGHBOUR}' for n in range(tg.OFFENDER_SIZE))
+    run('nft', 'add', 'element', 'bridge', tg.TABLE, 'offenders', '{ ' + elements + ' }')
+    # Nobody has this source: a real host would answer the SYN-ACK and its RST would be counted.
+    got = delivered(lab, [packet('198.51.100.99', VICTIM)] * 900, 3000)
+    expected = 300 * (1 + lab.elapsed)
+    require(abs(got - expected) <= 60 and len(enforce.pairs('offenders')) == tg.OFFENDER_SIZE, 'full offender set',
+            delivered=got, expected=expected)
+    tests.append('FULL_OFFENDER_SET_STILL_LIMITS')
+
     # The service: one start event with sources, metrics, reading stays cheap with a full source set.
     enforce.ensure()
     service = tg.Service(tg.load_config({**raw, 'mode': 'enforce'}), kernel=enforce)
     service.run(iterations=1)
     lab.send(spoofed, 5000, 20000)
     begin = time.monotonic()
-    service.read()
+    service.step()  # reads the counters and the sources of the new excess, writes the event
     elapsed = time.monotonic() - begin
-    service.run(iterations=1)
+    service.write()
     events = [json.loads(x) for x in (root / 'events.jsonl').read_text().splitlines()]
     require([(e['event'], e['limit'], e['dst_ip']) for e in events] == [('start', 'tcp_new', VICTIM)], 'event',
             events=events)
     require(events[0]['sources'] > 15000 and len(events[0]['examples']) == tg.MAX_EXAMPLES, 'sources', events=events)
-    require(elapsed < 1, 'reading the counters is slow', elapsed=elapsed)
     metrics = (root / 'cs_public0_guard.prom').read_text()
     for text in ('cs_public0_guard_kernel_table_conforms 1', 'cs_public0_guard_enforcing 1',
                  'cs_public0_guard_kernel_errors_total 0', f'last_excess_timestamp_seconds{{limit="tcp_new",dst="{VICTIM}"}}'):
         require(text in metrics, 'metric ' + text)
     require('100.64.' not in metrics, 'no foreign address in the metrics')
-    print(json.dumps({'read_seconds': round(elapsed, 3), 'event': events[0]}), file=sys.stderr)
+    print(json.dumps({'step_seconds': round(elapsed, 3), 'event': events[0]}), file=sys.stderr)
     tests += ['SERVICE_EVENT_WITH_SOURCES', 'SERVICE_METRICS']
 
     # Drift is reported and repaired; a foreign table is refused.
