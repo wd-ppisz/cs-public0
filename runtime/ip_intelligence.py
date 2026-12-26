@@ -38,9 +38,12 @@ SPECIAL = tuple(ipaddress.ip_network(x) for x in (
     '172.16.0.0/12', '192.0.0.0/24', '192.0.2.0/24', '192.168.0.0/16',
     '198.18.0.0/15', '198.51.100.0/24', '203.0.113.0/24', '224.0.0.0/3'))
 # Maximum publication age. Providers sometimes skip a release for more than two
-# days (Spamhaus DROP, 2026-11-25..27); a list of that age is still enforced.
-# LIST_AGE: blocking and network lists (Spamhaus, IPsum, FireHOL).
+# days; a list of that age is still enforced.
+# LIST_AGE: blocking and network lists (IPsum, FireHOL).
 LIST_AGE = 4 * 86400
+# Spamhaus DROP often publishes nothing from Thursday to Monday (95 h and 87 h
+# in December 2026) and longer around holidays. Its netblocks change slowly.
+SPAMHAUS_AGE = 7 * 86400
 DETECTION_AGE = 3 * 86400
 # The passive DNS reader and the flow probe's D7 detector accept a ThreatFox
 # catalog for at most a day after the API snapshot (dns_ioc.DomainCatalog); its
@@ -54,7 +57,7 @@ SOURCES = {
                'github': ('stamparm/ipsum', 'levels/3.txt')},
     'firehol1': {'url': 'https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset', 'format': 'networks', 'mode': 'detect', 'interval': 3600, 'age': LIST_AGE,
                  'github': ('firehol/blocklist-ipsets', 'firehol_level1.netset')},
-    'spamhaus': {'url': 'https://www.spamhaus.org/drop/drop_v4.json', 'format': 'spamhaus', 'mode': 'inbound_drop', 'interval': 3600, 'age': LIST_AGE},
+    'spamhaus': {'url': 'https://www.spamhaus.org/drop/drop_v4.json', 'format': 'spamhaus', 'mode': 'inbound_drop', 'interval': 3600, 'age': SPAMHAUS_AGE},
     'threatfox': {'url': 'https://threatfox-api.abuse.ch/api/v1/', 'format': 'threatfox', 'mode': 'detect', 'interval': 3600, 'age': THREATFOX_AGE,
                   'max_bytes': THREATFOX_MAX_BYTES},
     'otx': {'url': 'https://otx.alienvault.com/api/v1/pulses/subscribed?limit=50', 'format': 'otx', 'mode': 'detect', 'interval': 3600, 'age': DETECTION_AGE},

@@ -193,8 +193,9 @@ class IntelligenceTests(unittest.TestCase):
 
     def test_age_policy_tolerates_skipped_provider_releases(self):
         ages = {name: spec['age'] for name, spec in ipi.SOURCES.items()}
-        self.assertEqual({n: ages[n] for n in ('spamhaus', 'ipsum3', 'firehol1')},
-                         dict.fromkeys(('spamhaus', 'ipsum3', 'firehol1'), 4 * 86400))
+        self.assertEqual(ages['spamhaus'], 7 * 86400)
+        self.assertEqual({n: ages[n] for n in ('ipsum3', 'firehol1')},
+                         dict.fromkeys(('ipsum3', 'firehol1'), 4 * 86400))
         self.assertEqual({n: ages[n] for n in ('ipinsights', 'otx')},
                          dict.fromkeys(('ipinsights', 'otx'), 3 * 86400))
 
@@ -227,15 +228,15 @@ class IntelligenceTests(unittest.TestCase):
         ipi.revalidate({'threatfox': feed})
         self.assertTrue(DomainCatalog.from_updater_state({'feeds': {'threatfox': feed}}).fresh(NOW))
 
-    def test_two_day_old_spamhaus_publication_is_still_enforced(self):
-        published = NOW - 2 * 86400 - 3600  # No new release since the day before yesterday.
+    def test_six_day_old_spamhaus_publication_is_still_enforced(self):
+        published = NOW - 6 * 86400  # No new release over a long holiday weekend.
         raw = b'{"cidr":"5.6.7.0/24","sblid":"x"}\n{"type":"metadata","timestamp":1}\n'
         with patch.object(ipi, 'retrieve', return_value=(raw, published)), \
                 patch.object(ipi.time, 'time', return_value=NOW):
             fetched = ipi.fetch_source('spamhaus', NOW, '/nonexistent')
-        self.assertEqual(fetched['expires_unix'], published + 4 * 86400)
+        self.assertEqual(fetched['expires_unix'], published + 7 * 86400)
         self.assertEqual(ipi.policy({'spamhaus': fetched}, [], NOW)['incoming'], ['5.6.7.0/24'])
-        with patch.object(ipi, 'retrieve', return_value=(raw, NOW - 4 * 86400 - 1)), \
+        with patch.object(ipi, 'retrieve', return_value=(raw, NOW - 7 * 86400 - 1)), \
                 patch.object(ipi.time, 'time', return_value=NOW), \
                 self.assertRaisesRegex(ValueError, 'source publication stale'):
             ipi.fetch_source('spamhaus', NOW, '/nonexistent')
@@ -268,15 +269,15 @@ class IntelligenceTests(unittest.TestCase):
         self.assertEqual([n for n, s in ipi.SOURCES.items() if 'max_bytes' in s], ['threatfox'])
 
     def test_retained_receipt_follows_the_installed_age_policy(self):
-        published = NOW - 2 * 86400 - 3600
-        # Accepted earlier under a two-day policy, retained after the publication aged out.
+        published = NOW - 4 * 86400 - 3600
+        # Accepted earlier under the four-day policy of v8, retained after the publication aged out.
         feed = dict(self.feed(['5.6.7.0/24'], sha256='a' * 64), fetched_unix=NOW - 7200,
-                    published_unix=published, expires_unix=published + 2 * 86400)
+                    published_unix=published, expires_unix=published + 4 * 86400)
         feeds = {'spamhaus': feed, 'unknown': {'fetched_unix': 1, 'published_unix': 1, 'expires_unix': 2},
                  'ipsum3': dict(self.feed(['1.2.3.4/32']), expires_unix=NOW + 60)}
         self.assertEqual(ipi.policy(feeds, [], NOW)['incoming'], [])
         ipi.revalidate(feeds)
-        self.assertEqual(feed['expires_unix'], published + 4 * 86400)
+        self.assertEqual(feed['expires_unix'], published + 7 * 86400)
         self.assertEqual(feeds['unknown']['expires_unix'], 2)
         self.assertEqual(feeds['ipsum3']['expires_unix'], NOW + 60)  # No publication time: unchanged.
         self.assertEqual(ipi.policy(feeds, [], NOW)['incoming'], ['5.6.7.0/24'])

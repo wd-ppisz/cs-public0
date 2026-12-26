@@ -35,7 +35,7 @@ source cannot be required.
 The withdrawn v3 updater matched source or destination addresses without proving
 who initiated the connection. IPInsights contained public resolver addresses,
 including `1.1.1.1` and `8.8.8.8`, so source-only blocking also dropped legitimate
-replies. Keep that deployment withdrawn. The immutable v5 to v8 bundles retain
+replies. Keep that deployment withdrawn. The immutable v5 to v9 bundles retain
 the v4 `ingress-syn-only-v2`: `ip daddr @protected ip saddr @incoming tcp flags &
 (fin | syn | rst | ack) == syn`. Both bridge names must still be `public0`.
 
@@ -81,10 +81,11 @@ updater has a 3 GiB cgroup limit, sized for the full fresh-download/apply cycle,
 including child processes; the smaller isolated subset alone is not sizing proof.
 
 A publication is accepted until it reaches the source's maximum age, measured
-from `Last-Modified` or the GitHub commit time. Spamhaus, IPsum and FireHOL may
-be four days old, IPInsights and OTX three days. Providers occasionally
-skip a release for more than two days (Spamhaus DROP, November 2026); such a
-list is still enforced. ThreatFox has no publication time: its API snapshot is
+from `Last-Modified` or the GitHub commit time. Spamhaus may be seven days old,
+IPsum and FireHOL four days, IPInsights and OTX three days. Spamhaus DROP often
+has no release from Thursday to Monday (95 h and 87 h in December 2026) and
+paused for more than four days over Christmas 2026; its netblocks change slowly,
+so such a list is still enforced. ThreatFox has no publication time: its API snapshot is
 valid for one day, the bound of the domain catalog (`dns_ioc.DomainCatalog`)
 shared by the passive DNS reader and the flow probe's D7 detector. Every run
 recomputes the expiry of retained receipts from the installed policy, so a
@@ -126,8 +127,9 @@ natural updater cycle and effective kernel readback before acceptance.
 
 A compatible successor keeps the kernel owner, rule expressions, configuration
 and state schema; v6 only changes source ages, v7 only the ThreatFox response
-bound and v8 only retires Feodo (a rollback to v7 resumes its refused attempts,
-without effect on policy). Install it into a new directory
+bound, v8 only retires Feodo (a rollback to v7 resumes its refused attempts,
+without effect on policy) and v9 only raises the Spamhaus age to seven days.
+Install it into a new directory
 with `cs_public0_ip_predecessor: {bundle: <old directory>, pins: <old hashes>}`.
 The playbook then requires the exact predecessor bytes, the installed updater
 unit running that predecessor without drop-ins, and, if the kernel table
@@ -137,7 +139,9 @@ uses the new path. Without a table (a predecessor that never applied) the
 successor creates it on its first apply, as the predecessor would have. The predecessor directory is kept for rollback and for consumers that
 attest its parser, such as the DNS reader. A predecessor does not revalidate
 retained receipts: after a rollback to v5 they keep the expiry computed by v6
-until their next successful download. To restore shorter ages immediately,
+until their next successful download. From v6 on, each version recomputes them
+on its first run, so a rollback from v9 to v8 restores the four-day Spamhaus
+limit at once. To restore shorter ages than the predecessor's,
 install a successor with those ages instead. A different kernel contract
 still requires the contained migration above.
 
