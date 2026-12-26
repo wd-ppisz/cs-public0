@@ -57,6 +57,11 @@
   producenta i bez utraty historii). Bundle v3 zawiera bieżący
   `egress_collector.py`, więc limity cyklu czytnika DNS to 50000 rekordów
   i 32 MiB (v2 miał 1000 i 2 MiB).
+- Updater IP v9: dopuszczalny wiek publikacji Spamhaus DROP 168 h zamiast 96 h.
+  Dostawca często nie wydaje listy od czwartku do poniedziałku (95 h i 87 h
+  w grudniu 2026), a w święta 2026 przerwa przekroczyła 96 h i ok. 1060 zakresów
+  wypadło z DROP. IPsum i FireHOL zostają przy 96 h, pozostałe źródła bez zmian.
+  Zgodny następca v8 bez zmiany konfiguracji i bez przerwy w DROP.
 
 ## 1.1.0 — 2026-11-11
 
