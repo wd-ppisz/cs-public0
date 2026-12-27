@@ -36,6 +36,14 @@ Każdy limit to kubełek żetonów w jądrze: `rate` na sekundę i zapas `burst`
 na `null` jest tylko mierzony. W `enforce` jądro odrzuca wyłącznie nadwyżkę, w `observe`
 reguły są te same, ale nic nie odrzucają.
 
+Usługa, która z natury przyjmuje dużo nowych połączeń z jednego źródła (np. magazyn S3), może
+być wyłączona z obu limitów TCP przez `tcp_limit_exempt`. Wyjątek to para adres i port, więc
+inne porty tego adresu dalej mają limity, a UDP, ICMP i fragmenty liczą się bez zmian.
+Połączenia objęte wyjątkiem są nadal mierzone w `class="tcp_new"`, ale nie zużywają kubełków,
+nie zajmują miejsca w zbiorze źródeł i nie są zgłaszane jako przekroczenie. Skutek uboczny:
+zalew nowych połączeń na taki port nie jest ograniczany ani zgłaszany przez tę warstwę, a jego
+SYN trafiają do wspólnej kolejki inspekcji.
+
 Stan jest ograniczony: na adres docelowy rozmiarem sieci chronionych (najwyżej 4096 adresów),
 na źródło rozmiarem `source_set_size` i czasem 10 s. Gdy zalew z fałszywych adresów zapełni
 zbiór źródeł, nadal działa limit adresu docelowego. Pełny zbiór dowodów (`offenders`) nie
@@ -71,12 +79,14 @@ w jądrze działają dalej.
     "udp": null,
     "icmp": null,
     "fragment": null
-  }
+  },
+  "tcp_limit_exempt": [{"address": "203.0.113.20", "port": 443}]
 }
 ```
 
 Progi są przykładem, nie zaleceniem. `burst` musi wynosić co najmniej tyle co `rate`.
-Zmiana trybu, progu lub sieci podmienia całą tabelę jedną transakcją i zeruje jej liczniki.
+`tcp_limit_exempt` jest opcjonalne: najwyżej 64 pary, adres musi należeć do `protected_networks`.
+Zmiana trybu, progu, sieci lub wyjątku podmienia całą tabelę jedną transakcją i zeruje jej liczniki.
 
 ## Metryki i zdarzenia
 
@@ -110,9 +120,10 @@ albo wycofaj.
 
 ## Testy
 
-- `tests/test_traffic_guard.py`: kontrakt konfiguracji, reguły, epizody, metryki.
+- `tests/test_traffic_guard.py`: kontrakt konfiguracji, reguły, wyjątki, epizody, metryki.
 - `tests/integration/guard.py` (root, pusty netns): prawdziwe jądro i cztery hosty z TCP.
   Podczas zalewu sąsiedni adres i trwające połączenie działają, limity przepuszczają tyle, ile
-  powinny, pełne zbiory źródeł nie zatrzymują ruchu ani nie wyłączają limitów, a wycofanie usuwa całą warstwę. To test
-  działania, nie wydajności. Na sensorze uruchamiaj wyłącznie przez
+  powinny, wyjątek działa tylko dla swojego adresu i portu, pełne zbiory źródeł nie zatrzymują
+  ruchu ani nie wyłączają limitów, a wycofanie usuwa całą warstwę. To test działania, nie
+  wydajności. Na sensorze uruchamiaj wyłącznie przez
   `systemd-run --wait --pipe --property=PrivateNetwork=yes python3 -B tests/integration/guard.py`.

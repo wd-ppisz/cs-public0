@@ -7,6 +7,8 @@
   i ogranicza nowe połączenia TCP, UDP, ICMP i fragmenty. Tryb `observe` tylko liczy, `enforce`
   odrzuca wyłącznie nadwyżkę. Metryki, zdarzenia, instalator z odbiorem i wycofaniem.
   [Opis](docs/traffic-guard.md).
+- Limity ruchu, wersja 2: `tcp_limit_exempt` wyłącza wskazane pary adres i port z obu limitów
+  nowych połączeń TCP. Ruch jest nadal mierzony, pozostałe limity bez zmian.
 - Detektor skanów przychodzących (ADR-067), wersja 2: liczy różne nieudane pary (cel, port)
   od źródła w oknie czasu z EVE `flow` i rodzaje technik z EVE `alert`. Prosty, pierwszy skan
   jest tylko zapisywany; blokadę powoduje lista IOC, powtórka, duża liczba par albo kilka

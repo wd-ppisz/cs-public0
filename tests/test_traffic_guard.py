@@ -36,7 +36,13 @@ class ConfigTest(unittest.TestCase):
                        {'limits': {'udp': None}}, {'limits': {**limits, 'udp': 5}},
                        {'limits': {**limits, 'udp': {'rate': 100, 'burst': 50}}},
                        {'limits': {**limits, 'udp': {'rate': 1, 'burst': 50}}},
-                       {'limits': {**limits, 'udp': {'rate': '100', 'burst': 100}}}):
+                       {'limits': {**limits, 'udp': {'rate': '100', 'burst': 100}}},
+                       {'tcp_limit_exempt': None}, {'tcp_limit_exempt': [A]}, {'tcp_limit_exempt': [{'address': A}]},
+                       {'tcp_limit_exempt': [{'address': A, 'port': 0}]},
+                       {'tcp_limit_exempt': [{'address': A, 'port': '443'}]},
+                       {'tcp_limit_exempt': [{'address': '198.51.100.1', 'port': 443}]},
+                       {'tcp_limit_exempt': [{'address': '2001:db8::1', 'port': 443}]},
+                       {'tcp_limit_exempt': [{'address': A, 'port': 443}] * 2}):
             with self.subTest(change), self.assertRaises(ValueError):
                 tg.load_config(raw(**change))
 
@@ -60,6 +66,18 @@ class RulesetTest(unittest.TestCase):
         rules = tg.ruleset(tg.load_config(raw(limits=dict.fromkeys(tg.LIMITS))))
         self.assertNotIn('limit rate', rules)
         self.assertIn('add @seen_udp { ip daddr counter }', rules)
+
+    def test_exempt_connections_are_counted_and_skip_both_tcp_limits(self):
+        exempt = [{'address': B, 'port': 443}, {'address': A, 'port': 443}]
+        plain = tg.ruleset(tg.load_config(raw())).splitlines()
+        rules = tg.ruleset(tg.load_config(raw(tcp_limit_exempt=exempt))).splitlines()
+        rule = f'    ip daddr . tcp dport {{ {A} . 443, {B} . 443 }} accept'
+        at = rules.index(rule)
+        self.assertEqual(rules[at - 1], '    add @seen_tcp_new { ip daddr counter }')
+        self.assertIn('goto excess_of_tcp_source', rules[at + 1])
+        self.assertIn('goto excess_of_tcp_new', rules[at + 2])
+        # Nothing else changes, so the other limits and addresses work as before.
+        self.assertEqual(rules[:at] + rules[at + 1:], plain)
 
 
 class FakeNft:

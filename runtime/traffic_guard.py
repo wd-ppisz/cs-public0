@@ -9,7 +9,8 @@ event at the start and the end of every excess.
 
 mode=observe has no verdict other than accept. mode=enforce drops only the
 packets above a limit: sources are never banned and TCP packets of existing
-connections are never limited. A limit set to null is measured, not applied.
+connections are never limited. A limit set to null is measured, not applied. New TCP
+connections to an address and port in tcp_limit_exempt are measured, never limited.
 
 Bounded by construction: state per destination is limited by the size of the
 protected networks, state per source by a fixed set size with a timeout. When
@@ -29,7 +30,7 @@ import time
 
 SCHEMA = 'cs-public0-guard-v1'
 EVENT_SCHEMA = 'cs-public0-guard-event-v1'
-VERSION = '1'
+VERSION = '2'
 TABLE = 'cs_public0_guard'
 OWNER = 'cs-public0-guard-v1'
 CHAIN = 'public0_forward'
@@ -43,6 +44,7 @@ SOURCE_TIMEOUT = 10
 OFFENDER_TIMEOUT = 60
 OFFENDER_SIZE = 1024
 MAX_ADDRESSES = 4096
+MAX_EXEMPT = 64
 MAX_EVENT_LOG = 8 * 1024 * 1024
 MAX_EXAMPLES = 10
 PEAK_WINDOW = 60
@@ -53,6 +55,7 @@ SOURCES_SECONDS = 60
 NAME = re.compile(r'[A-Za-z0-9_.-]{1,15}\Z')
 CONFIG_KEYS = {'schema', 'mode', 'bridge', 'sensor_id', 'protected_networks', 'state_directory', 'metrics_file',
                'event_log', 'sample_seconds', 'quiet_seconds', 'source_set_size', 'limits'}
+OPTIONAL_KEYS = {'tcp_limit_exempt'}
 
 
 def require(value, message):
@@ -69,7 +72,8 @@ def absolute(value):
 
 
 def load_config(raw):
-    require(isinstance(raw, dict) and set(raw) == CONFIG_KEYS, 'configuration keys do not match the contract')
+    require(isinstance(raw, dict) and set(raw) - OPTIONAL_KEYS == CONFIG_KEYS,
+            'configuration keys do not match the contract')
     require(raw['schema'] == SCHEMA, 'unsupported schema')
     require(raw['mode'] in ('observe', 'enforce'), 'mode must be observe or enforce')
     for key in ('bridge', 'sensor_id'):
@@ -94,7 +98,19 @@ def load_config(raw):
         require(integer(limit['rate'], 10, 10000000) and integer(limit['burst'], 1, 10000000), name + ' out of range')
         # A smaller burst would cut ordinary traffic that arrives in clumps.
         require(limit['burst'] >= limit['rate'], name + ': burst must be at least one second of the rate')
-    return {**raw, 'protected_networks': networks}
+    exempt = raw.get('tcp_limit_exempt', [])
+    require(isinstance(exempt, list) and len(exempt) <= MAX_EXEMPT, 'tcp_limit_exempt must be a list')
+    pairs = set()
+    for row in exempt:
+        require(isinstance(row, dict) and set(row) == {'address', 'port'},
+                'tcp_limit_exempt: address and port are required')
+        require(isinstance(row['address'], str) and integer(row['port'], 1, 65535), 'tcp_limit_exempt is invalid')
+        address = ipaddress.ip_address(row['address'])
+        # An address outside the protected networks is a mistake: it has no limit to be exempt from.
+        require(any(address in x for x in networks), 'tcp_limit_exempt: the address is not protected')
+        pairs.add((address, row['port']))
+    require(len(pairs) == len(exempt), 'tcp_limit_exempt has duplicates')
+    return {**raw, 'protected_networks': networks, 'tcp_limit_exempt': sorted(pairs)}
 
 
 def ruleset(config):
@@ -127,6 +143,10 @@ def ruleset(config):
         lines += [f'    {verdict}', '  }']
     for name in CLASSES[1:]:
         lines += [f'  chain class_{name} {{', f'    add @seen_{name} {{ ip daddr counter }}']
+        if name == 'tcp_new' and config['tcp_limit_exempt']:
+            # Before both TCP limits, so exempt connections neither use a budget nor fill the source set.
+            pairs = ', '.join(f'{address} . {port}' for address, port in config['tcp_limit_exempt'])
+            lines.append(f'    ip daddr . tcp dport {{ {pairs} }} accept')
         for limit in (x for x in LIMITS if LIMITS[x] == name and x in limits):
             bucket = f'limit rate over {limits[limit]["rate"]}/second burst {limits[limit]["burst"]} packets'
             if limit == 'tcp_source':
@@ -473,7 +493,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     config = read_config(args.config)
     if args.command == 'check':
-        print(json.dumps({'mode': config['mode'], 'limits': config['limits']}))
+        print(json.dumps({'mode': config['mode'], 'limits': config['limits'],
+                          'tcp_limit_exempt': [f'{a}:{p}' for a, p in config['tcp_limit_exempt']]}))
         return 0
     kernel = Kernel(config)
     if args.command == 'verify':
