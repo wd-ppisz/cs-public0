@@ -6,8 +6,8 @@ own namespaces (attacker, client, attacked address, neighbour). The attacker sen
 raw frames with spoofed sources. Checks that observe never changes forwarding,
 that enforce limits only the attacked address, that the neighbour and existing
 connections keep working, the limit per source, an exempt address and port, UDP,
-ICMP and fragments, a full source set, a foreign table, a changed table and the withdrawal. This is a test
-of behaviour, not of performance.
+ICMP and fragments, frames copied to every port, a full source set, a foreign table, a changed
+table and the withdrawal. This is a test of behaviour, not of performance.
 Exit 77 = prerequisites unavailable (not a pass).
 
 Usage: sudo unshare --net python3 -B tests/integration/guard.py
@@ -134,9 +134,9 @@ class Lab:
         self.processes.append(p)
         return p
 
-    def send(self, packets, rate, count):
+    def send(self, packets, rate, count, mac=None):
         """Paced raw frames from the attacker; `elapsed` keeps the real sending time."""
-        head = bytes.fromhex(self.mac.replace(':', '')) + bytes.fromhex('020000000001') + b'\x08\x00'
+        head = bytes.fromhex((mac or self.mac).replace(':', '')) + bytes.fromhex('020000000001') + b'\x08\x00'
         frames = [head + x for x in packets]
         with open('/proc/self/ns/net') as home, open(f'/proc/{self.pid["attacker"]}/ns/net') as there:
             libc_setns(there.fileno())
@@ -218,7 +218,7 @@ def scenario(lab, root):
     tests.append('TABLE_CREATED_EXACT')
 
     result = lab.traffic(spoofed, 4000, 4)
-    seen, over = observe.counted('seen_tcp_new'), observe.counted('over_tcp_new')
+    seen, over = counted(observe, 'seen_tcp_new'), counted(observe, 'over_tcp_new')
     require(seen[VICTIM][0] >= 16000, 'observe counts every packet', seen=seen)
     # The bucket refills while the sender works, so the real sending time counts.
     expected = 16000 - 1000 - 1000 * lab.elapsed
@@ -236,7 +236,7 @@ def scenario(lab, root):
     print(json.dumps({'enforce_flood': result}), file=sys.stderr)
     require(result['neighbour'][0] == result['neighbour'][1] > 20, 'the neighbour must not notice', result=result)
     require(result['long'] > 20, 'the existing connection must work', result=result)
-    require(enforce.counted('over_tcp_new').keys() == {VICTIM}, 'only the attacked address is limited')
+    require(counted(enforce, 'over_tcp_new').keys() == {VICTIM}, 'only the attacked address is limited')
     tests += ['NEIGHBOUR_UNAFFECTED', 'EXISTING_CONNECTION_UNAFFECTED']
 
     time.sleep(2.5)
@@ -247,10 +247,10 @@ def scenario(lab, root):
 
     # One loud source: its excess is cut before it uses up the budget of the address.
     time.sleep(2.5)
-    before = enforce.counted('over_tcp_new')[VICTIM][0]
+    before = counted(enforce, 'over_tcp_new')[VICTIM][0]
     result = lab.traffic([packet('198.51.100.66', VICTIM)], 1200, 4)
     require(enforce.excess()['tcp_source'] >= 2500, 'limit per source', excess=enforce.excess())
-    require(enforce.counted('over_tcp_new')[VICTIM][0] == before, 'budget of the address left for others')
+    require(counted(enforce, 'over_tcp_new')[VICTIM][0] == before, 'budget of the address left for others')
     require(result['victim'][0] == result['victim'][1] > 20, 'clients still reach the attacked address', result=result)
     require(enforce.sources('tcp_source', VICTIM) == {'sources': 1, 'examples': ['198.51.100.66']}, 'offender named')
     tests += ['SOURCE_LIMIT_KEEPS_ADDRESS_REACHABLE', 'OFFENDER_NAMED']
@@ -261,7 +261,7 @@ def scenario(lab, root):
         got = delivered(lab, [sample] * count, count)  # one second at four times the rate
         expected = min(count, rates[name] * (1 + lab.elapsed))
         require(abs(got - expected) <= rates[name] * 0.4, name + ' limit', delivered=got, expected=expected)
-        require(enforce.counted('seen_' + name)[VICTIM][0] == count, name + ' counted')
+        require(counted(enforce, 'seen_' + name)[VICTIM][0] == count, name + ' counted')
     tests.append('UDP_ICMP_FRAGMENT_LIMITS')
     others = [packet(CLIENT, VICTIM, flags=x) for x in (16, 18, 24, 4, 17)]
     got = delivered(lab, others * 600, 3000)
@@ -282,15 +282,42 @@ def scenario(lab, root):
             require(got == len(sample), 'exempt connections are never dropped', mode=mode, delivered=got)
         require(not any(kernel.excess().values()) and not kernel.pairs('limit_tcp_source'), 'exempt: no excess',
                 excess=kernel.excess())
-        require(kernel.counted('seen_tcp_new')[VICTIM][0] == 10000, 'exempt connections are still counted')
+        require(counted(kernel, 'seen_tcp_new')[VICTIM][0] == 10000, 'exempt connections are still counted')
         delivered(lab, [packet('198.51.100.99', VICTIM, port=22)] * 2000, 4000)
         require(kernel.excess()['tcp_source'] >= 1000, 'another port keeps the limit per source')
         delivered(lab, [packet('198.51.100.99', NEIGHBOUR)] * 2000, 4000)
         many = [packet(f'100.{64 + n // 65536}.{n // 256 % 256}.{n % 256}', NEIGHBOUR) for n in range(6000)]
         delivered(lab, many, 4000)
         for limit in ('tcp_source', 'tcp_new'):
-            require(kernel.counted('over_' + limit)[NEIGHBOUR][0] >= 1000, 'another address keeps ' + limit)
+            require(counted(kernel, 'over_' + limit)[NEIGHBOUR][0] >= 1000, 'another address keeps ' + limit)
     tests += ['EXEMPT_NEVER_LIMITED', 'EXEMPT_IS_ONLY_THE_ADDRESS_AND_PORT']
+
+    # Nobody has this MAC, so the bridge copies every frame to the three other ports. One source stays
+    # below its limit and many sources below the limit of the address, although the copies do not.
+    unknown, copies = '02:00:00:00:ff:ff', len(HOSTS) - 1
+    single = [packet('198.51.100.99', VICTIM)]
+    for mode in ('observe', 'enforce'):
+        kernel = tg.Kernel(tg.load_config({**raw, 'mode': mode}))
+        kernel.ensure()
+        service = tg.Service(tg.load_config({**raw, 'mode': mode}), kernel=kernel)
+        service.step()
+        for sample, rate in ((single * 600, 200), (spoofed[:1500], 500)):
+            got = delivered(lab, sample, rate, unknown)
+            require(got == copies * len(sample), 'copies below the limit pass', mode=mode, delivered=got)
+        service.step()
+        service.write()
+        require(not any(kernel.excess().values()), 'copies are not an excess', mode=mode, excess=kernel.excess())
+        line = f'cs_public0_guard_packets_total{{class="tcp_new",dst="{VICTIM}"}} 2100\n'
+        require(line in (root / 'cs_public0_guard.prom').read_text(), 'every packet is counted once')
+        # A real excess is still found, and measured once.
+        got = delivered(lab, single * 2400, 1200, unknown)
+        passed = 300 * (1 + lab.elapsed)
+        over = counted(kernel, 'over_tcp_source')[VICTIM][0]
+        require(abs(over - (2400 - passed)) <= 120, 'excess of a copied flood', mode=mode, over=over, passed=passed)
+        expected = copies * (2400 if mode == 'observe' else passed)
+        require(abs(got - expected) <= (0 if mode == 'observe' else copies * 120), 'copied flood', mode=mode,
+                delivered=got, expected=expected)
+    tests += ['COPIED_FRAMES_COUNT_ONCE', 'COPIED_FLOOD_LIMITED']
 
     # A full source set must not stop anything by itself.
     small = tg.Kernel(tg.load_config({**raw, 'mode': 'enforce', 'source_set_size': 1024}))
@@ -352,7 +379,15 @@ def scenario(lab, root):
     return tests
 
 
-def delivered(lab, packets, rate):
+def counted(kernel, name):
+    """{address: (packets, bytes)} at the busiest output port."""
+    rows = {}
+    for (dst, _), row in kernel.counted(name).items():
+        rows[dst] = max(row, rows.get(dst, (0, 0)))
+    return rows
+
+
+def delivered(lab, packets, rate, mac=None):
     """How many of the packets leave the bridge, by a counter in a separate later table."""
     run('nft', 'add', 'table', 'bridge', 'lab_after')
     try:
@@ -360,7 +395,7 @@ def delivered(lab, packets, rate):
         # Only the test packets: the attacker's kernel sends IPv6 discovery on its own.
         run('nft', 'add', 'rule', 'bridge', 'lab_after', 'c', 'iifname', 'lab0', 'ether', 'type', 'ip', 'counter')
         run('nft', 'add', 'rule', 'bridge', 'lab_after', 'c', 'iifname', 'lab0', 'ether', 'type', '!=', 'ip', 'counter')
-        lab.send(packets, rate, len(packets))
+        lab.send(packets, rate, len(packets), mac)
         time.sleep(0.1)
         rows = json.loads(run('nft', '-j', 'list', 'table', 'bridge', 'lab_after'))['nftables']
         count, other = (e['counter']['packets'] for x in rows if 'rule' in x for e in x['rule']['expr'] if 'counter' in e)

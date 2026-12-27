@@ -32,6 +32,11 @@ temu pakiety już odrzucone nie zużywają limitu atakowanego adresu.
 | `udp`, `icmp` | niefragmentowane pakiety protokołu | adres docelowy |
 | `fragment` | fragmenty IPv4 dowolnego protokołu | adres docelowy |
 
+Do każdego klucza dochodzi port wyjściowy mostu. Ramkę do nieznanego adresu MAC most kopiuje na
+wszystkie porty i każda kopia przechodzi przez łańcuch osobno. Dzięki temu kopia zużywa limit
+tylko swojego portu, a metryki i zdarzenia podają przyrost z najbardziej obciążonego portu, czyli
+liczbę pakietów, a nie kopii.
+
 Każdy limit to kubełek żetonów w jądrze: `rate` na sekundę i zapas `burst`. Limit ustawiony
 na `null` jest tylko mierzony. W `enforce` jądro odrzuca wyłącznie nadwyżkę, w `observe`
 reguły są te same, ale nic nie odrzucają.
@@ -44,8 +49,8 @@ nie zajmują miejsca w zbiorze źródeł i nie są zgłaszane jako przekroczenie
 zalew nowych połączeń na taki port nie jest ograniczany ani zgłaszany przez tę warstwę, a jego
 SYN trafiają do wspólnej kolejki inspekcji.
 
-Stan jest ograniczony: na adres docelowy rozmiarem sieci chronionych (najwyżej 4096 adresów),
-na źródło rozmiarem `source_set_size` i czasem 10 s. Gdy zalew z fałszywych adresów zapełni
+Stan jest ograniczony: na adres docelowy rozmiarem sieci chronionych (najwyżej 4096 adresów)
+i średnio 64 portami mostu na adres, na źródło rozmiarem `source_set_size` i czasem 10 s. Gdy zalew z fałszywych adresów zapełni
 zbiór źródeł, nadal działa limit adresu docelowego. Pełny zbiór dowodów (`offenders`) nie
 wyłącza limitu: brakuje wtedy tylko adresów w zdarzeniu.
 
@@ -102,8 +107,8 @@ adresy mogą być sfałszowane. Bez limitu `tcp_source` zdarzenie nie zawiera ź
 nie zapisuje. Zatrzymanie usługi kończy trwające przekroczenia zdarzeniem `end` z polem
 `interrupted`; po awarii procesu zdarzenia `end` nie ma.
 
-Liczniki obejmują pakiety przechodzące przez most. Ramka do nieznanego adresu MAC jest
-powielana na wszystkie porty i liczy się tyle razy, ile kopii powstało.
+Liczniki obejmują pakiety przechodzące przez most i zaczynają od zera po każdym starcie usługi.
+Ramka skopiowana na kilka portów liczy się raz.
 
 ## Instalacja i wycofanie
 
@@ -123,7 +128,8 @@ albo wycofaj.
 - `tests/test_traffic_guard.py`: kontrakt konfiguracji, reguły, wyjątki, epizody, metryki.
 - `tests/integration/guard.py` (root, pusty netns): prawdziwe jądro i cztery hosty z TCP.
   Podczas zalewu sąsiedni adres i trwające połączenie działają, limity przepuszczają tyle, ile
-  powinny, wyjątek działa tylko dla swojego adresu i portu, pełne zbiory źródeł nie zatrzymują
+  powinny, wyjątek działa tylko dla swojego adresu i portu, ramki kopiowane na wszystkie porty
+  liczą się raz, pełne zbiory źródeł nie zatrzymują
   ruchu ani nie wyłączają limitów, a wycofanie usuwa całą warstwę. To test działania, nie
   wydajności. Na sensorze uruchamiaj wyłącznie przez
   `systemd-run --wait --pipe --property=PrivateNetwork=yes python3 -B tests/integration/guard.py`.
