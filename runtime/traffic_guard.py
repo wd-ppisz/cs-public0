@@ -12,8 +12,12 @@ packets above a limit: sources are never banned and TCP packets of existing
 connections are never limited. A limit set to null is measured, not applied. New TCP
 connections to an address and port in tcp_limit_exempt are measured, never limited.
 
+The bridge copies a frame with an unknown destination MAC to every port and each copy
+passes the chain. Counters and buckets are therefore kept per address and output port:
+every copy meets its own bucket, and the busiest port gives the number of packets.
+
 Bounded by construction: state per destination is limited by the size of the
-protected networks, state per source by a fixed set size with a timeout. When
+protected networks and PORTS, state per source by a fixed set size with a timeout. When
 the source set is full, the limit of the destination still works.
 """
 import argparse
@@ -30,7 +34,7 @@ import time
 
 SCHEMA = 'cs-public0-guard-v1'
 EVENT_SCHEMA = 'cs-public0-guard-event-v1'
-VERSION = '2'
+VERSION = '3'
 TABLE = 'cs_public0_guard'
 OWNER = 'cs-public0-guard-v1'
 CHAIN = 'public0_forward'
@@ -41,6 +45,9 @@ CLASSES = ('all', 'tcp_new', 'udp', 'icmp', 'fragment')
 # Every limit applies to the packets of one class; tcp_source is checked before tcp_new.
 LIMITS = {'tcp_source': 'tcp_new', 'tcp_new': 'tcp_new', 'udp': 'udp', 'icmp': 'icmp', 'fragment': 'fragment'}
 SOURCE_TIMEOUT = 10
+# Output ports per address that fit in a set; an idle counter of a removed port expires.
+PORTS = 64
+SEEN_TIMEOUT = 3600
 OFFENDER_TIMEOUT = 60
 OFFENDER_SIZE = 1024
 MAX_ADDRESSES = 4096
@@ -115,19 +122,25 @@ def load_config(raw):
 
 def ruleset(config):
     """The whole table as one nft batch body (without the replacement prologue)."""
-    size = sum(x.num_addresses for x in config['protected_networks'])
+    size = sum(x.num_addresses for x in config['protected_networks']) * PORTS
+    key = 'type ipv4_addr . ifname'
     verdict = 'drop' if config['mode'] == 'enforce' else 'accept'
     limits = {k: v for k, v in config['limits'].items() if v}
     lines = [f'table bridge {TABLE} {{', f'  comment "{OWNER}"']
     for name in CLASSES:
-        lines.append(f'  set seen_{name} {{ type ipv4_addr; size {size}; flags dynamic; counter; }}')
+        lines.append(f'  set seen_{name} {{ {key}; size {size}; flags dynamic,timeout; timeout {SEEN_TIMEOUT}s; '
+                     f'counter; }}')
     for name in LIMITS:
         lines.append(f'  counter excess_{name} {{ }}')
-        lines.append(f'  set over_{name} {{ type ipv4_addr; size {size}; flags dynamic; counter; }}')
+        # No timeout: this set is read only after a change, so an expired counter would go unnoticed.
+        lines.append(f'  set over_{name} {{ {key}; size {size}; flags dynamic; counter; }}')
         if name != 'tcp_source':
-            lines.append(f'  set limit_{name} {{ type ipv4_addr; size {size}; flags dynamic; }}')
+            # A bucket may expire only after it had the time to refill.
+            refill = -(-limits[name]['burst'] // limits[name]['rate']) if name in limits else 0
+            lines.append(f'  set limit_{name} {{ {key}; size {size}; flags dynamic,timeout; '
+                         f'timeout {max(SOURCE_TIMEOUT, refill)}s; }}')
     # No counter per source: counters are per CPU and would cost far more memory than the bucket.
-    lines += [f'  set limit_tcp_source {{ type ipv4_addr . ipv4_addr; size {config["source_set_size"]}; '
+    lines += [f'  set limit_tcp_source {{ type ipv4_addr . ipv4_addr . ifname; size {config["source_set_size"]}; '
               f'flags dynamic,timeout; timeout {SOURCE_TIMEOUT}s; }}',
               f'  set offenders {{ type ipv4_addr . ipv4_addr; size {OFFENDER_SIZE}; flags dynamic,timeout; '
               f'timeout {OFFENDER_TIMEOUT}s; }}']
@@ -135,14 +148,14 @@ def ruleset(config):
     # evidence that no longer fits never turns a limit off.
     for limit in limits:
         lines += [f'  chain excess_of_{limit} {{', f'    counter name excess_{limit}',
-                  f'    add @over_{limit} {{ ip daddr counter }}']
+                  f'    add @over_{limit} {{ ip daddr . oifname counter }}']
         if limit == 'tcp_source':
             lines.append('    update @offenders { ip saddr . ip daddr }')
         # accept ends only this chain: later tables still see the packet. In observe it keeps
         # the order of enforce, where a dropped packet never reaches the next limit.
         lines += [f'    {verdict}', '  }']
     for name in CLASSES[1:]:
-        lines += [f'  chain class_{name} {{', f'    add @seen_{name} {{ ip daddr counter }}']
+        lines += [f'  chain class_{name} {{', f'    update @seen_{name} {{ ip daddr . oifname counter }}']
         if name == 'tcp_new' and config['tcp_limit_exempt']:
             # Before both TCP limits, so exempt connections neither use a budget nor fill the source set.
             pairs = ', '.join(f'{address} . {port}' for address, port in config['tcp_limit_exempt'])
@@ -150,16 +163,16 @@ def ruleset(config):
         for limit in (x for x in LIMITS if LIMITS[x] == name and x in limits):
             bucket = f'limit rate over {limits[limit]["rate"]}/second burst {limits[limit]["burst"]} packets'
             if limit == 'tcp_source':
-                match = f'update @limit_tcp_source {{ ip saddr . ip daddr {bucket} }}'
+                match = f'update @limit_tcp_source {{ ip saddr . ip daddr . oifname {bucket} }}'
             else:
-                match = f'add @limit_{limit} {{ ip daddr {bucket} }}'
+                match = f'update @limit_{limit} {{ ip daddr . oifname {bucket} }}'
             lines.append(f'    {match} goto excess_of_{limit}')
         lines.append('  }')
     networks = ', '.join(str(x) for x in config['protected_networks'])
     lines += [f'  chain {CHAIN} {{', f'    type filter hook forward priority {PRIORITY}; policy accept;',
               f'    meta ibrname != "{config["bridge"]}" accept', f'    meta obrname != "{config["bridge"]}" accept',
               '    ether type != ip accept', f'    ip daddr != {{ {networks} }} accept',
-              '    add @seen_all { ip daddr counter }',
+              '    update @seen_all { ip daddr . oifname counter }',
               '    ip frag-off & 0x3fff != 0 goto class_fragment',
               '    ip protocol vmap { 1 : goto class_icmp, 17 : goto class_udp }',
               '    tcp flags & (fin | syn | rst | ack) == syn goto class_tcp_new', '  }', '}']
@@ -240,13 +253,13 @@ class Kernel:
         raise ValueError('set is missing: ' + name)
 
     def counted(self, name):
-        """{address: (packets, bytes)} of a per-destination set."""
-        return {x['elem']['val']: (x['elem']['counter']['packets'], x['elem']['counter']['bytes'])
+        """{(address, output port): (packets, bytes)} of a per-destination set."""
+        return {tuple(x['elem']['val']['concat']): (x['elem']['counter']['packets'], x['elem']['counter']['bytes'])
                 for x in self._set(name)}
 
     def pairs(self, name):
         """[(source, destination)] of a per-source set."""
-        return [tuple((x['elem']['val'] if 'elem' in x else x)['concat']) for x in self._set(name)]
+        return [tuple((x['elem']['val'] if 'elem' in x else x)['concat'][:2]) for x in self._set(name)]
 
     def excess(self):
         rows = json.loads(self.nft('-j', 'list', 'counters', 'table', 'bridge', TABLE))['nftables']
@@ -288,6 +301,34 @@ def append_event(path, row):
         f.write(json.dumps(row, sort_keys=True).encode() + b'\n')
 
 
+def delta(new, old):
+    return new - old if new >= old else new  # a replaced table or an expired counter starts from zero
+
+
+class Totals:
+    """Packets and bytes per address since the first read, from counters per address and port.
+
+    Copies of one packet are counted at different ports, so between two reads the busiest port
+    has seen every packet once. A sum would count the copies.
+    """
+
+    def __init__(self):
+        self.before = None
+        self.rows = {}
+
+    def add(self, counters):
+        grown = {}
+        for key, new in counters.items():
+            old = new if self.before is None else self.before.get(key, (0, 0))
+            now, best = [delta(n, o) for n, o in zip(new, old)], grown.get(key[0], (0, 0))
+            grown[key[0]] = (max(now[0], best[0]), max(now[1], best[1]))
+        for dst, (packets, size) in grown.items():
+            total = self.rows.get(dst, (0, 0))
+            self.rows[dst] = (total[0] + packets, total[1] + size)
+        self.before = counters
+        return dict(self.rows)
+
+
 class Meter:
     """Turns cumulative kernel counters into rates, peaks and excess episodes.
 
@@ -306,10 +347,6 @@ class Meter:
         self.active = {}
         self.episodes = dict.fromkeys(LIMITS, 0)
 
-    @staticmethod
-    def delta(new, old):
-        return new - old if new >= old else new  # a replaced table starts from zero
-
     def sample(self, seen, over, now, tick):
         """Returns [(kind, limit, address, episode)] for episodes that start or end."""
         # The first sample is only a baseline: older packets have no known time.
@@ -319,13 +356,13 @@ class Meter:
             for name, rows in seen.items():
                 before = self.seen.get(name, {})
                 for dst, (packets, _) in rows.items():
-                    rate = self.delta(packets, before.get(dst, (0, 0))[0]) / elapsed
+                    rate = delta(packets, before.get(dst, (0, 0))[0]) / elapsed
                     history = [x for x in self.peaks.get((name, dst), ()) if x[0] > tick - PEAK_WINDOW and x[1] > rate]
                     self.peaks[(name, dst)] = history + [(tick, rate)]
             for limit, rows in over.items():
                 before = self.over.get(limit, {})
                 for dst, (packets, _) in rows.items():
-                    extra = self.delta(packets, before.get(dst, (0, 0))[0])
+                    extra = delta(packets, before.get(dst, (0, 0))[0])
                     if not extra:
                         continue
                     key = (limit, dst)
@@ -402,16 +439,20 @@ class Service:
         self.kernel_errors = self.event_errors = 0
         self.totals = {}
         self.over = {}
+        self.counts = {}
         self.sources_at = None
         self.stopping = False
 
+    def count(self, name):
+        return self.counts.setdefault(name, Totals()).add(self.kernel.counted(name))
+
     def read(self):
         """One consistent-enough read: the excess sets only when a total has changed."""
-        seen = {name: self.kernel.counted('seen_' + name) for name in CLASSES}
+        seen = {name: self.count('seen_' + name) for name in CLASSES}
         totals = self.kernel.excess()
         for name in LIMITS:
             if name not in self.over or totals[name] != self.totals.get(name):
-                self.over[name] = self.kernel.counted('over_' + name)
+                self.over[name] = self.count('over_' + name)
         self.totals = totals
         return seen, dict(self.over)
 

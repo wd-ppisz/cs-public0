@@ -60,12 +60,21 @@ class RulesetTest(unittest.TestCase):
         self.assertIn('limit rate over 1000/second burst 2000 packets', limited[1])
         # The verdict is a rule of its own: a full evidence set must not prevent it.
         self.assertEqual([x for x in rules.splitlines() if 'drop' in x], ['    drop'] * 2)
-        self.assertIn('size 256;', rules)
+        self.assertIn(f'size {256 * tg.PORTS};', rules)
 
     def test_measured_only_limits_have_no_bucket(self):
         rules = tg.ruleset(tg.load_config(raw(limits=dict.fromkeys(tg.LIMITS))))
         self.assertNotIn('limit rate', rules)
-        self.assertIn('add @seen_udp { ip daddr counter }', rules)
+        self.assertIn('update @seen_udp { ip daddr . oifname counter }', rules)
+
+    def test_every_bucket_and_counter_is_kept_per_output_port(self):
+        limits = {x: {'rate': 10, 'burst': 1000} for x in tg.LIMITS}
+        rules = tg.ruleset(tg.load_config(raw(limits=limits))).splitlines()
+        used = [x for x in rules if ' counter }' in x or 'limit rate' in x]
+        self.assertEqual(len(used), len(tg.CLASSES) + 2 * len(tg.LIMITS))
+        self.assertFalse([x for x in used if ' . oifname ' not in x])
+        # A bucket that expires before it refills would hand out a new burst too early.
+        self.assertIn('timeout 100s;', next(x for x in rules if 'set limit_udp ' in x))
 
     def test_exempt_connections_are_counted_and_skip_both_tcp_limits(self):
         exempt = [{'address': B, 'port': 443}, {'address': A, 'port': 443}]
@@ -73,7 +82,7 @@ class RulesetTest(unittest.TestCase):
         rules = tg.ruleset(tg.load_config(raw(tcp_limit_exempt=exempt))).splitlines()
         rule = f'    ip daddr . tcp dport {{ {A} . 443, {B} . 443 }} accept'
         at = rules.index(rule)
-        self.assertEqual(rules[at - 1], '    add @seen_tcp_new { ip daddr counter }')
+        self.assertEqual(rules[at - 1], '    update @seen_tcp_new { ip daddr . oifname counter }')
         self.assertIn('goto excess_of_tcp_source', rules[at + 1])
         self.assertIn('goto excess_of_tcp_new', rules[at + 2])
         # Nothing else changes, so the other limits and addresses work as before.
@@ -132,6 +141,24 @@ class KernelTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'foreign owner'):
                 action()
         self.assertFalse(any('delete' in a or '-f' in a for a, _ in nft.calls))
+
+
+class TotalsTest(unittest.TestCase):
+    def test_copies_of_a_packet_count_once(self):
+        totals = tg.Totals()
+        self.assertEqual(totals.add({(A, 'vnet1'): (7, 70)}), {A: (0, 0)}, 'older packets are the baseline')
+        # 100 packets copied to three ports, then 50 only to the right one.
+        flood = {(A, 'vnet1'): (107, 1070), (A, 'vnet2'): (100, 1000), (A, 'uplink'): (100, 1000)}
+        self.assertEqual(totals.add(flood), {A: (100, 1000)})
+        self.assertEqual(totals.add({**flood, (A, 'vnet2'): (150, 1500)}), {A: (150, 1500)})
+
+    def test_a_new_port_and_an_expired_counter_never_lower_the_total(self):
+        totals = tg.Totals()
+        totals.add({(A, 'vnet1'): (0, 0)})
+        for counters, expected in (({(A, 'vnet1'): (500, 5000)}, 500), ({(A, 'vnet9'): (20, 200)}, 520),
+                                   ({}, 520), ({(A, 'vnet9'): (5, 50)}, 525), ({(A, 'vnet9'): (2, 20)}, 527)):
+            totals.add(counters)
+            self.assertEqual(totals.rows[A], (expected, expected * 10))
 
 
 class MeterTest(unittest.TestCase):
@@ -212,14 +239,15 @@ class ServiceTest(unittest.TestCase):
         return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
 
     def test_events_metrics_and_cheap_reads(self):
-        self.kernel.data['seen_tcp_new'] = {A: (10, 600), B: (1, 60)}
+        self.kernel.data['seen_tcp_new'] = {(A, 'vnet1'): (10, 600), (B, 'vnet2'): (1, 60)}
         self.service.step()
         self.kernel.reads.clear()
         self.now += 2
         self.service.step()
         self.assertFalse([x for x in self.kernel.reads if x.startswith('over_')], 'no change, no extra read')
-        self.kernel.data['seen_tcp_new'][A] = (6010, 360600)
-        self.kernel.data['over_tcp_new'][A] = (2000, 120000)
+        for port, before in (('vnet1', 10), ('vnet2', 0)):  # copied to both ports
+            self.kernel.data['seen_tcp_new'][(A, port)] = (before + 6000, (before + 6000) * 60)
+            self.kernel.data['over_tcp_new'][(A, port)] = (2000, 120000)
         self.now += 2
         self.service.step()
         self.service.verify()
@@ -243,7 +271,7 @@ class ServiceTest(unittest.TestCase):
 
     def test_stopping_closes_the_episode_as_interrupted(self):
         self.service.step()
-        self.kernel.data['over_tcp_new'][A] = (5, 300)
+        self.kernel.data['over_tcp_new'][(A, 'vnet1')] = (5, 300)
         self.now += 2
         self.service.step()
         self.service.stop()
@@ -262,7 +290,7 @@ class ServiceTest(unittest.TestCase):
     def test_unwritable_event_log_is_counted(self):
         self.service.config = {**self.config, 'event_log': self.tmp.name + '/missing/e.jsonl'}
         self.service.step()
-        self.kernel.data['over_tcp_new'][A] = (5, 300)
+        self.kernel.data['over_tcp_new'][(A, 'vnet1')] = (5, 300)
         self.now += 2
         self.service.step()
         self.assertEqual(self.service.event_errors, 1)
