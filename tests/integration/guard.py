@@ -5,8 +5,8 @@ bridge named like the sensor bridge and four hosts with a real TCP stack in thei
 own namespaces (attacker, client, attacked address, neighbour). The attacker sends
 raw frames with spoofed sources. Checks that observe never changes forwarding,
 that enforce limits only the attacked address, that the neighbour and existing
-connections keep working, the limit per source, UDP, ICMP and fragments, a full
-source set, a foreign table, a changed table and the withdrawal. This is a test
+connections keep working, the limit per source, an exempt address and port, UDP,
+ICMP and fragments, a full source set, a foreign table, a changed table and the withdrawal. This is a test
 of behaviour, not of performance.
 Exit 77 = prerequisites unavailable (not a pass).
 
@@ -269,6 +269,28 @@ def scenario(lab, root):
     got = delivered(lab, [packet(VICTIM, CLIENT)] * 3000, 3000)
     require(got == 3000, 'outbound traffic is never limited', delivered=got)
     tests += ['OTHER_TCP_UNLIMITED', 'OUTBOUND_UNLIMITED']
+
+    # An exempt address and port: above both limits nothing is excess, and the limits still work
+    # for another port of that address and for another address.
+    exempt = {'tcp_limit_exempt': [{'address': VICTIM, 'port': 443}]}
+    loud = [packet('198.51.100.99', VICTIM)] * 4000  # nobody has this source, as below
+    for mode in ('observe', 'enforce'):
+        kernel = tg.Kernel(tg.load_config({**raw, **exempt, 'mode': mode}))
+        require(kernel.ensure() == 'replaced' and kernel.conforms() and kernel.ensure() == 'kept', 'exempt table')
+        for sample in (loud, spoofed[:6000]):
+            got = delivered(lab, sample, 4000)
+            require(got == len(sample), 'exempt connections are never dropped', mode=mode, delivered=got)
+        require(not any(kernel.excess().values()) and not kernel.pairs('limit_tcp_source'), 'exempt: no excess',
+                excess=kernel.excess())
+        require(kernel.counted('seen_tcp_new')[VICTIM][0] == 10000, 'exempt connections are still counted')
+        delivered(lab, [packet('198.51.100.99', VICTIM, port=22)] * 2000, 4000)
+        require(kernel.excess()['tcp_source'] >= 1000, 'another port keeps the limit per source')
+        delivered(lab, [packet('198.51.100.99', NEIGHBOUR)] * 2000, 4000)
+        many = [packet(f'100.{64 + n // 65536}.{n // 256 % 256}.{n % 256}', NEIGHBOUR) for n in range(6000)]
+        delivered(lab, many, 4000)
+        for limit in ('tcp_source', 'tcp_new'):
+            require(kernel.counted('over_' + limit)[NEIGHBOUR][0] >= 1000, 'another address keeps ' + limit)
+    tests += ['EXEMPT_NEVER_LIMITED', 'EXEMPT_IS_ONLY_THE_ADDRESS_AND_PORT']
 
     # A full source set must not stop anything by itself.
     small = tg.Kernel(tg.load_config({**raw, 'mode': 'enforce', 'source_set_size': 1024}))
