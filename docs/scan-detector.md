@@ -142,9 +142,10 @@ i `egress_model.py`). Konfiguracja jest najpierw sprawdzana zainstalowanym kodem
 potem zastępuje bieżącą. Odbiór wymaga świeżych metryk wybranego trybu, nowych rekordów EVE
 `flow`, procesu uruchomionego po ostatniej zmianie plików i niezależnego odczytu tabeli
 (`verify`). Nieudany odbiór zatrzymuje i wyłącza jednostkę oraz usuwa jej tabelę (fail-open).
-Host bez maszyn nie ma ruchu, więc nie ma też rekordów `flow`. Przechodzi odbiór po 75 s tylko
-wtedy, gdy detektor czyta plik EVE, a rekordy `stats` Suricaty od ostatniego sprzed tego okna pokazują
-stałą liczbę pakietów. Bez restartu Suricaty i bez zmian w tabelach innych właścicieli.
+Host bez ruchu klientów nie ma przepływów TCP, najwyżej rozgłoszenia i pakiety protokołów routingu.
+Przechodzi odbiór po 75 s tylko wtedy, gdy detektor czyta plik EVE, a według rekordów `stats` Suricaty
+od ostatniego sprzed tego okna przybywa mniej niż 5 pakietów na sekundę i licznik się nie cofa.
+Rekord `flow` TCP w tym oknie, którego detektor nie policzył, oznacza nieudany odbiór. Bez restartu Suricaty i bez zmian w tabelach innych właścicieli.
 
 - Zwolnienie adresu od razu: `scan_detector.py unblock --config … --address …`. Działa do
   końca pierwotnego TTL; trwały wyjątek należy do whitelisty.

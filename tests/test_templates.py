@@ -145,7 +145,7 @@ class Templates(unittest.TestCase):
 class ScanAcceptance(unittest.TestCase):
     """Runs the acceptance script of ansible/scan.yml with a fake clock and an EVE file."""
 
-    def accept(self, *, packets, flow_metric=0, flow_record=False, lines=80, stats_until=75, conforms=1, rotate=False):
+    def accept(self, *, packets, flow_metric=0, flow_record=None, lines=80, stats_until=75, conforms=1, rotate=False):
         block = next(t for t in yaml.safe_load((ROOT / 'ansible/scan.yml').read_text())[0]['tasks']
                      if t['name'] == 'Activate and accept the detector, or withdraw it')['block']
         script = next(t for t in block if t['name'].startswith('Require positive'))['ansible.builtin.command']['argv'][-1]
@@ -174,7 +174,7 @@ class ScanAcceptance(unittest.TestCase):
                         f.write('\n' + json.dumps({'timestamp': at.strftime('%Y-%m-%dT%H:%M:%S.%f+0000'),
                                 'event_type': 'stats', 'stats': {'decoder': {'pkts': packets(age)}}}) + '\n')
                         if flow_record and age == 30:
-                            f.write('{"event_type":"flow"}\n')
+                            f.write(json.dumps({'event_type': 'flow', 'proto': flow_record}) + '\n')
 
             tick()
             given = json.dumps({'metrics': str(metrics), 'mode': 'enforce', 'bundle': 'b', 'config': 'c',
@@ -193,12 +193,18 @@ class ScanAcceptance(unittest.TestCase):
         self.assertTrue(idle)
         self.assertGreaterEqual(waited, 75)
 
+    def test_bridge_with_broadcasts_only_is_accepted(self):
+        idle, waited = self.accept(packets=lambda age: 207860 + int(age * 1.8), flow_record='UDP')
+        self.assertTrue(idle)
+        self.assertGreaterEqual(waited, 75)
+
     def test_blind_detector_is_refused(self):
         for name, case in {
-                'packets without flow records': {'packets': lambda age: age},
-                'packet before the first new statistics': {'packets': lambda age: int(age > 0)},
-                'one late packet': {'packets': lambda age: int(age > 70)},
-                'flow record the detector did not count': {'packets': lambda age: 7, 'flow_record': True},
+                'packets without flow records': {'packets': lambda age: age * 5},
+                'packets before the first new statistics': {'packets': lambda age: 400 * int(age > 0)},
+                'late packets': {'packets': lambda age: 400 * int(age > 70)},
+                'sensor restarted': {'packets': lambda age: 207860 if age < 40 else 7},
+                'TCP flow the detector did not count': {'packets': lambda age: 7, 'flow_record': 'TCP'},
                 'detector reads nothing': {'packets': lambda age: 7, 'lines': 0},
                 'sensor stopped writing': {'packets': lambda age: 7, 'stats_until': 36},
                 'rotated file': {'packets': lambda age: 7, 'rotate': True},
