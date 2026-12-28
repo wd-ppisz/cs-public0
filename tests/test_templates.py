@@ -156,7 +156,11 @@ class ScanAcceptance(unittest.TestCase):
             eve, metrics, code = tmp / 'eve.json', tmp / 'scan.prom', tmp / 'code.py'
             code.write_text('')
             os.utime(code, (begin - 60, begin - 60))
-            eve.write_text('{"event_type":"flow"}\n{"event_type":"stats","cut')
+            # History before the window: a TCP flow and a sensor restart must not matter.
+            old = datetime.datetime.fromtimestamp(begin - 60, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%f+0000')
+            eve.write_text('{"event_type":"flow","proto":"TCP"}\n' + json.dumps(
+                {'timestamp': old, 'event_type': 'stats', 'stats': {'decoder': {'pkts': 10 ** 9}}})
+                + '\n{"event_type":"stats","cut')
 
             def tick(seconds=0):
                 clock[0] += seconds
