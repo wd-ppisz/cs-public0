@@ -286,8 +286,10 @@
                     return (s.st_dev, s.st_ino), s.st_size
 
                 def idle(start):
-                    # A bridge without any workload forwards nothing. The sensor proves it: its last
-                    # `stats` record before this window and all later ones show the same packet count.
+                    # A bridge without workloads carries at most broadcasts and routing hellos. The sensor
+                    # proves it: from its last `stats` record before this window on, its packet counter never
+                    # goes back and grows by less than 5 packets/s, and it logs no TCP flow. The detector
+                    # counts every TCP flow record, so one in this window would mean that it is blind.
                     if start[0] is None or position()[0] != start[0] or position()[1] - start[1] > 32 << 20:
                         return False
                     seen, at_byte = [], max(0, start[1] - (1 << 20))
@@ -297,17 +299,20 @@
                             before, at_byte = at_byte < start[1], at_byte + len(line)
                             try:
                                 d = json.loads(line)
-                                if d.get('event_type') == 'flow' and not before:
+                                if d.get('event_type') == 'flow' and d.get('proto') == 'TCP' and not before:
                                     return False
                                 if d.get('event_type') == 'stats':
                                     at = datetime.datetime.strptime(d['timestamp'], '%Y-%m-%dT%H:%M:%S.%f%z')
                                     if before:
-                                        seen.clear()  # keep only the last one as the baseline
+                                        seen.clear()  # of the records before this window keep only the last one
                                     seen.append((at.timestamp(), int(d['stats']['decoder']['pkts'])))
                             except (ValueError, KeyError, TypeError, AttributeError):
                                 continue  # the first or the last line may be cut
-                    return (len(seen) > 1 and seen[0][0] <= begin and len({n for _, n in seen}) == 1
-                            and seen[-1][0] - seen[0][0] >= 30 and abs(time.time() - seen[-1][0]) <= 35)
+                    if len(seen) < 2 or any(b[1] < a[1] for a, b in zip(seen, seen[1:])):
+                        return False
+                    span = seen[-1][0] - seen[0][0]
+                    return (seen[0][0] <= begin and span >= 30 and abs(time.time() - seen[-1][0]) <= 35
+                            and seen[-1][1] - seen[0][1] < 5 * span)
 
                 start = position()
                 deadline = begin + 75
